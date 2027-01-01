@@ -49,6 +49,38 @@ struct MemoryDetailScreen: View {
         let _ = interfaceLanguage
         VStack(spacing: 0) {
             if chromeVisible { topBar.transition(.opacity) }
+            #if !CAM_CAPTURE_EXTENSION
+            if isCloudOffloaded, item.kind == .video, let stream = cloudStreamPlayer {
+                VideoPlayer(player: stream)
+                    .id(item.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        if chromeVisible { offloadedPullPill }
+                    }
+            } else {
+                MemoryZoomView(aspectRatio: item.aspectRatio, editing: isEditingLayout,
+                               liveEnabled: item.isLivePhoto && player.isReady,
+                               onTap: toggleChrome, onStep: step, onLivePress: setLivePlayback) {
+                    mediaSurface
+                }
+                .id(item.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topLeading) {
+                    if chromeVisible, item.isLivePhoto, !isEditingLayout {
+                        Label(L10n.text(player.isReady ? "按住播放" : "正在准备 LIVE"), systemImage: "livephoto")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(12).allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if chromeVisible, isCloudOffloaded {
+                        offloadedPullPill
+                    }
+                }
+            }
+            #else
             MemoryZoomView(aspectRatio: item.aspectRatio, editing: isEditingLayout,
                            liveEnabled: item.isLivePhoto && player.isReady,
                            onTap: toggleChrome, onStep: step, onLivePress: setLivePlayback) {
@@ -65,6 +97,7 @@ struct MemoryDetailScreen: View {
                         .padding(12).allowsHitTesting(false)
                 }
             }
+            #endif
             if chromeVisible {
                 VStack(spacing: 6) {
                     if item.kind == .video, item.isComplete { playbackControls }
@@ -470,31 +503,35 @@ struct MemoryDetailScreen: View {
                     Image(systemName: "icloud").font(.largeTitle).foregroundStyle(.secondary)
                 }
             }
-
-            HStack(spacing: 10) {
-                Image(systemName: "icloud.fill").foregroundStyle(.blue)
-                Text(L10n.text("已释放本机原片"))
-                    .font(.caption.weight(.medium))
-                Spacer(minLength: 4)
-                Button {
-                    Task { await pullOriginals() }
-                } label: {
-                    if jotmoCloud.downloadingIDs.contains(item.id) {
-                        ProgressView().scaleEffect(0.75)
-                    } else {
-                        Text(L10n.text("回拉原片 \(CloudSyncSafety.formatBytes(jotmoCloud.expectedRemoteBytes(for: item)))"))
-                            .font(.caption.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(jotmoCloud.downloadingIDs.contains(item.id))
-                .accessibilityIdentifier("pullCloudOriginalsButton")
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding(.horizontal, 12).padding(.bottom, 12)
         }
+    }
+
+    private var offloadedPullPill: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "icloud.fill").foregroundStyle(.blue)
+            Text(L10n.text("已释放本机原片"))
+                .font(.caption.weight(.medium))
+            Spacer(minLength: 4)
+            Button {
+                Task { await pullOriginals() }
+            } label: {
+                if jotmoCloud.downloadingIDs.contains(item.id) {
+                    ProgressView().scaleEffect(0.75)
+                } else {
+                    Text(L10n.text("回拉原片 \(CloudSyncSafety.formatBytes(jotmoCloud.expectedRemoteBytes(for: item)))"))
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .foregroundStyle(.white)
+            .controlSize(.small)
+            .disabled(jotmoCloud.downloadingIDs.contains(item.id))
+            .accessibilityIdentifier("pullCloudOriginalsButton")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     private func pullOriginals() async {

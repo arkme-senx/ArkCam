@@ -186,9 +186,9 @@ struct JotmoAccountSettingsView: View {
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 196, height: 196)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                    .frame(width: 176, height: 176)
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
                     .accessibilityIdentifier("jotmoScanQRCode")
 
                 Text(L10n.text("使用另一台设备上的即我 App 扫码，或保存二维码后在即我「扫一扫 → 相册」识别授权。"))
@@ -204,6 +204,8 @@ struct JotmoAccountSettingsView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .foregroundStyle(.white)
                     .disabled(isSavingQR)
                     .accessibilityIdentifier("saveJotmoQRButton")
 
@@ -288,6 +290,8 @@ struct JotmoAccountSettingsView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .foregroundStyle(.white)
             .disabled(isVerifyingEmail || email.trimmingCharacters(in: .whitespaces).isEmpty || emailCode.trimmingCharacters(in: .whitespaces).isEmpty)
             .accessibilityIdentifier("jotmoEmailLoginButton")
         }
