@@ -12,6 +12,7 @@ final class MediaLibrary: ObservableObject {
     private var reloadTask: Task<Void, Never>?
     private var reloadRevision = 0
     private var changesDuringRead: [UUID: MemoryItem] = [:]
+    private var filePresence: [UUID: Set<String>] = [:]
     private var recoveryTask: Task<Void, Never>?
     private var recoveryRevision = 0
     private let readItems: @Sendable (LibraryDisk) throws -> [MemoryItem]
@@ -33,12 +34,22 @@ final class MediaLibrary: ObservableObject {
                 let revision = reloadRevision
                 changesDuringRead.removeAll()
                 let disk = disk, reader = readItems
-                let result = await Task.detached(priority: .utility) { Result { try reader(disk) } }.value
+                let result = await Task.detached(priority: .utility) {
+                    Result { () -> ([MemoryItem], [UUID: Set<String>]) in
+                        let items = try reader(disk)
+                        return (items, Self.scanFilePresence(items: items, disk: disk))
+                    }
+                }.value
                 switch result {
-                case .success(let loaded):
+                case .success(let (loaded, scannedPresence)):
                     var merged = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                    var presence = scannedPresence
                     // A capture or edit can finish while the directory scan is in flight.
-                    for (id, item) in changesDuringRead { merged[id] = item }
+                    for (id, item) in changesDuringRead {
+                        merged[id] = item
+                        presence[id] = Self.scanFileNames(for: item, disk: disk)
+                    }
+                    filePresence = presence
                     items = merged.values.sorted { $0.captureDate > $1.captureDate }
                 case .failure(let error): message = "无法读取回忆：\(error.localizedDescription)"
                 }
@@ -55,6 +66,7 @@ final class MediaLibrary: ObservableObject {
 
     func insert(_ item: MemoryItem) {
         if reloadTask != nil { changesDuringRead[item.id] = item }
+        filePresence[item.id] = Self.scanFileNames(for: item, disk: disk)
         if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
         else {
             let index = items.firstIndex { $0.captureDate < item.captureDate } ?? items.endIndex
@@ -128,12 +140,48 @@ final class MediaLibrary: ObservableObject {
     }
 
     func renderURL(for item: MemoryItem, front: Bool, live: Bool = false) -> URL? {
-        item.renderFile(front: front, live: live).map { disk.folder(for: item.id).appendingPathComponent($0) }
+        guard let name = item.renderFile(front: front, live: live) else { return nil }
+        if let cached = filePresence[item.id] {
+            return cached.contains(name) ? disk.folder(for: item.id).appendingPathComponent(name) : nil
+        }
+        let url = disk.folder(for: item.id).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Prefers full original when present, otherwise falls back to persistent ~40KB offloaded thumbnail.
+    func displayThumbnailURL(for item: MemoryItem, front: Bool) -> URL? {
+        if let original = renderURL(for: item, front: front) { return original }
+        let selectedFront = item.capturedLayout.isDual ? front : item.capturedLayout.frontIsPrimary
+        let thumbName = selectedFront ? "front-thumb.jpg" : "rear-thumb.jpg"
+        if let cached = filePresence[item.id] {
+            return cached.contains(thumbName) ? disk.folder(for: item.id).appendingPathComponent(thumbName) : nil
+        }
+        return disk.thumbnailURL(for: item.id, front: selectedFront)
     }
 
     func liveURL(for item: MemoryItem, front: Bool) -> URL? {
         guard let name = front ? item.frontLiveFile : item.rearLiveFile else { return nil }
         return disk.folder(for: item.id).appendingPathComponent(name)
+    }
+
+    func removeLocal(id: UUID) {
+        filePresence.removeValue(forKey: id)
+        items.removeAll { $0.id == id }
+        disk.removeFolder(for: id)
+    }
+
+    nonisolated private static func scanFilePresence(items: [MemoryItem], disk: LibraryDisk) -> [UUID: Set<String>] {
+        var result: [UUID: Set<String>] = [:]
+        for item in items {
+            result[item.id] = scanFileNames(for: item, disk: disk)
+        }
+        return result
+    }
+
+    nonisolated private static func scanFileNames(for item: MemoryItem, disk: LibraryDisk) -> Set<String> {
+        let folder = disk.folder(for: item.id)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
+        return Set(names)
     }
 }
 

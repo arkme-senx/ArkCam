@@ -81,7 +81,7 @@ end
   localized_resources.each { |ref| extension.resources_build_phase.add_file_reference(ref) }
   if capture
     extension.resources_build_phase.add_file_reference(logo)
-    excluded = ['CamApp.swift', 'DebugFixtures.swift', 'LockedCaptureImport.swift']
+    excluded = ['CamApp.swift', 'DebugFixtures.swift', 'LockedCaptureImport.swift', 'JotmoCloudModels.swift', 'JotmoKeychainStore.swift', 'JotmoAPIClient.swift', 'JotmoAuthService.swift', 'JotmoCloudSyncService.swift', 'JotmoAccountSettingsView.swift']
     project.main_group['Cam'].files.each do |ref|
       next unless ref.path.end_with?('.swift') && !excluded.include?(ref.path)
       extension.source_build_phase.add_file_reference(ref)

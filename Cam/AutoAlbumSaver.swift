@@ -152,6 +152,43 @@ enum PhotosAlbumWriter {
     }
 }
 
+struct BackgroundSaveRuntime {
+    var isBackgrounded: @MainActor () -> Bool
+    var remainingTime: @MainActor () -> TimeInterval
+    var beginTask: @MainActor (@escaping @Sendable () -> Void) -> Bool
+    var endTask: @MainActor () -> Void
+
+    static var live: BackgroundSaveRuntime {
+        #if !CAM_CAPTURE_EXTENSION
+        var activeID: UIBackgroundTaskIdentifier = .invalid
+        return BackgroundSaveRuntime(
+            isBackgrounded: { UIApplication.shared.applicationState == .background },
+            remainingTime: { UIApplication.shared.backgroundTimeRemaining },
+            beginTask: { expiration in
+                if activeID != .invalid { return true }
+                activeID = UIApplication.shared.beginBackgroundTask(withName: "Save Cam to Photos") {
+                    expiration()
+                }
+                return activeID != .invalid
+            },
+            endTask: {
+                guard activeID != .invalid else { return }
+                let id = activeID
+                activeID = .invalid
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        )
+        #else
+        return BackgroundSaveRuntime(
+            isBackgrounded: { false },
+            remainingTime: { .greatestFiniteMagnitude },
+            beginTask: { _ in false },
+            endTask: {}
+        )
+        #endif
+    }
+}
+
 @MainActor
 final class AutoAlbumSaver: ObservableObject {
     @Published private(set) var isSaving = false
@@ -186,9 +223,14 @@ final class AutoAlbumSaver: ObservableObject {
     private var manualStages: [UUID: AlbumSaveStage] = [:]
     private var manualWaiters: [CheckedContinuation<Void, Never>] = []
     private var queuedAt: [UUID: TimeInterval] = [:]
-    #if !CAM_CAPTURE_EXTENSION
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    #endif
+    private var holdingBackgroundTask = false
+    var backgroundRuntime: BackgroundSaveRuntime = .live
+    var photoAuthorizationProvider: () -> PHAuthorizationStatus = {
+        PHPhotoLibrary.authorizationStatus(for: .addOnly)
+    }
+    var exportHandler: (MemoryItem, LibraryDisk, TimeInterval, @escaping @Sendable (AlbumSaveStage) -> Void) async throws -> Void = { item, disk, waited, progress in
+        try await AutomaticAlbumExport.save(item, disk: disk, queueSeconds: waited, progress: progress)
+    }
 
     func state(for item: MemoryItem) -> AlbumItemSaveState { itemStates[item.id] ?? .unknown }
     func savedReceipt(for id: UUID) -> AlbumSaveReceipt? { receipts[id] }
@@ -249,14 +291,20 @@ final class AutoAlbumSaver: ObservableObject {
         refreshCounts(); start()
     }
 
-    private func waitingReason(for item: MemoryItem) -> String {
+    func waitingReason(for item: MemoryItem) -> String {
         if !canWork { return "等待返回 App" }
         if energy.thermal == .serious || energy.thermal == .critical { return "等待降温" }
         if capturing { return "等待拍摄结束" }
         if cameraVisible && pressure >= .serious { return "等待相机负载降低" }
-        if Self.isHeavy(item) && cameraVisible {
+        if cameraVisible {
+            if Self.isHeavy(item) {
+                if energy.lowPower { return "低电量模式：进入回忆继续保存" }
+                if energy.thermal != .nominal || pressure != .normal { return "等待降温，或进入回忆继续保存" }
+                return "离开取景或进入回忆后继续保存"
+            }
             if energy.lowPower { return "低电量模式：进入回忆继续保存" }
-            if energy.thermal != .nominal || pressure != .normal { return "等待降温，或进入回忆继续保存" }
+            if energy.thermal != .nominal { return "等待降温" }
+            if pressure != .normal { return "等待相机负载降低" }
         }
         return "正在排队"
     }
@@ -354,14 +402,32 @@ final class AutoAlbumSaver: ObservableObject {
     }
 
     private func start() {
-        guard canWork, backgroundWorkAllowed, manualStages.isEmpty, let disk else { return }
+        guard canWork, backgroundWorkAllowed, pendingCount > 0, manualStages.isEmpty, let disk else {
+            if workers.isEmpty { endBackgroundSave() }
+            return
+        }
+        let candidates = items.filter(eligible)
+        guard !candidates.isEmpty else {
+            if workers.isEmpty { endBackgroundSave() }
+            return
+        }
+        // Request UIBackgroundTask execution time BEFORE reading remainingTime;
+        // UIApplication.backgroundTimeRemaining is only valid while holding an
+        // active background task.
+        if backgroundRuntime.isBackgrounded() {
+            beginBackgroundSave()
+            if !holdingBackgroundTask || backgroundRuntime.remainingTime() < 10 {
+                if workers.isEmpty { endBackgroundSave() }
+                return
+            }
+        }
         let allowPhotoLane = energy.thermal == .nominal && !energy.lowPower && pressure == .normal && !capturing &&
-            PHPhotoLibrary.authorizationStatus(for: .addOnly) == .authorized
-        let ordered = items.sorted {
+            photoAuthorizationProvider() == .authorized
+        let ordered = candidates.sorted {
             if Self.isHeavy($0) != Self.isHeavy($1) { return !Self.isHeavy($0) }
             return $0.captureDate < $1.captureDate
         }
-        for item in ordered where eligible(item) {
+        for item in ordered {
             let active = Array(activeHeavy.values)
             guard Self.canSchedule(heavy: Self.isHeavy(item), activeHeavy: active, allowPhotoLane: allowPhotoLane) else { continue }
             stages[item.id] = .preparing
@@ -373,6 +439,7 @@ final class AutoAlbumSaver: ObservableObject {
         }
         refreshCounts()
         if !workers.isEmpty { beginBackgroundSave() }
+        else { endBackgroundSave() }
     }
 
     private func process(_ item: MemoryItem, disk: LibraryDisk) async {
@@ -381,12 +448,14 @@ final class AutoAlbumSaver: ObservableObject {
             stages.removeValue(forKey: item.id); workers.removeValue(forKey: item.id)
             activeHeavy.removeValue(forKey: item.id)
             invalidateReceipt(item.id); refreshCounts()
+            // Chain the next queued item while still holding the background task
+            // so multi-item background draining never drops its execution budget.
+            if canWork { start() }
             if workers.isEmpty {
                 endBackgroundSave()
                 let waiters = manualWaiters; manualWaiters.removeAll()
                 waiters.forEach { $0.resume() }
             }
-            if canWork { start() }
         }
         do {
             if try store.receipt(item.id)?.phase == .writing {
@@ -394,7 +463,7 @@ final class AutoAlbumSaver: ObservableObject {
                 issue = "有一项保存结果待确认，请先查看系统相册，再决定是否重试。"
                 return
             }
-            var authorization = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            var authorization = photoAuthorizationProvider()
             if authorization == .notDetermined && !locked {
                 authorization = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             }
@@ -409,7 +478,7 @@ final class AutoAlbumSaver: ObservableObject {
             guard canWork, backgroundWorkAllowed, CaptureWorkPolicy.albumExport(energy: energy, pressure: pressure,
                 cameraVisible: cameraVisible, capturing: capturing, heavy: Self.isHeavy(item)) else { return }
             let waited = max(0, ProcessInfo.processInfo.systemUptime - (queuedAt[item.id] ?? ProcessInfo.processInfo.systemUptime))
-            try await AutomaticAlbumExport.save(item, disk: disk, queueSeconds: waited, progress: { [weak self] stage in
+            try await exportHandler(item, disk, waited, { [weak self] stage in
                 Task { @MainActor in
                     guard let self, self.workers[item.id] != nil else { return }
                     self.stages[item.id] = stage; self.refreshCounts()
@@ -427,20 +496,18 @@ final class AutoAlbumSaver: ObservableObject {
     }
 
     private func beginBackgroundSave() {
-        #if !CAM_CAPTURE_EXTENSION
-        guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Save Cam to Photos") { [weak self] in
+        guard !holdingBackgroundTask else { return }
+        holdingBackgroundTask = backgroundRuntime.beginTask { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.workers.values.forEach { $0.cancel() }; self.endBackgroundSave()
+                self.workers.values.forEach { $0.cancel() }
+                self.endBackgroundSave()
             }
         }
-        #endif
     }
     private func endBackgroundSave() {
-        #if !CAM_CAPTURE_EXTENSION
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask); backgroundTask = .invalid
-        #endif
+        guard holdingBackgroundTask else { return }
+        holdingBackgroundTask = false
+        backgroundRuntime.endTask()
     }
 }

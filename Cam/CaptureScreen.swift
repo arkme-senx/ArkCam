@@ -75,11 +75,23 @@ struct CameraChromeGeometry {
     let kind: CaptureKind
     var aspect: CaptureAspect? = nil
     var landscapeCapture = false
-    var usesSideRail: Bool { size.width >= 650 && size.width > size.height }
-    private var classic: Bool { size.width <= 500 && size.height / max(1, size.width) >= 1.95 && !landscapeCapture }
+    var safeAreaInsets = EdgeInsets()
+    var horizontalSizeClass: UserInterfaceSizeClass? = nil
+    var verticalSizeClass: UserInterfaceSizeClass? = nil
+    private var regularCanvas: Bool {
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
+    }
+    var usesSideRail: Bool { regularCanvas && size.width > size.height }
+    private var classic: Bool {
+        !regularCanvas && size.width <= 500 && size.height / max(1, size.width) >= 1.95 && !landscapeCapture
+    }
     var scale: CGFloat { classic ? min(size.width / 375, size.height / 812) : min(1, max(0.92, size.width / 375)) }
-    var centerX: CGFloat { usesSideRail ? size.width - 124 : size.width / 2 }
-    var photoTop: CGFloat { classic ? 106 * scale : 64 }
+    private var topInset: CGFloat { regularCanvas ? max(0, safeAreaInsets.top) : 0 }
+    private var bottomInset: CGFloat { regularCanvas ? max(0, safeAreaInsets.bottom) : 0 }
+    private var leadingInset: CGFloat { regularCanvas ? max(0, safeAreaInsets.leading) : 0 }
+    private var trailingInset: CGFloat { regularCanvas ? max(0, safeAreaInsets.trailing) : 0 }
+    var centerX: CGFloat { usesSideRail ? size.width - trailingInset - 124 : size.width / 2 }
+    var photoTop: CGFloat { classic ? 106 * scale : max(64, topInset + 24) }
     private var ratio: CGFloat {
         let value = aspect?.ratio ?? kind.aspectRatio
         return landscapeCapture ? 1 / value : value
@@ -93,19 +105,25 @@ struct CameraChromeGeometry {
             return CGRect(x: 0, y: top, width: size.width, height: height)
         }
         let area = usesSideRail
-            ? CGRect(x: 16, y: 64, width: max(1, size.width - 264), height: max(1, size.height - 88))
-            : CGRect(x: 0, y: photoTop, width: size.width, height: max(1, shutterY - shutterDiameter / 2 - 14 - photoTop))
+            ? CGRect(x: leadingInset + 16, y: photoTop,
+                     width: max(1, size.width - leadingInset - trailingInset - 248 - 16),
+                     height: max(1, size.height - bottomInset - 88 - photoTop))
+            : CGRect(x: leadingInset, y: photoTop,
+                     width: max(1, size.width - leadingInset - trailingInset),
+                     height: max(1, shutterY - shutterDiameter / 2 - 14 - photoTop))
         let width = min(area.width, area.height * ratio)
         let height = width / ratio
         return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
     }
-    var topControlsY: CGFloat { classic ? 77.3 * scale : 36 }
+    var topControlsY: CGFloat { classic ? 77.3 * scale : max(36, topInset + 24) }
     var shutterY: CGFloat {
-        if usesSideRail { return max(120, size.height * 0.40) }
-        if !classic { return size.height - 150 }
+        if usesSideRail {
+            return min(max(120, size.height * 0.40), size.height - bottomInset - shutterDiameter / 2 - 24)
+        }
+        if !classic { return bottomY - 96 * scale }
         return min(photoTop + size.width * 4 / 3 + 55.67 * scale, bottomY - 80 * scale)
     }
-    var bottomY: CGFloat { size.height - 54 * scale }
+    var bottomY: CGFloat { size.height - max(54 * scale, bottomInset + 32) }
     var zoomY: CGFloat { classic ? min(preview.maxY - 36 * scale, shutterY - 91.67 * scale) : preview.maxY - 30 }
     var shutterDiameter: CGFloat { 80.67 * scale }
     var shutterInnerDiameter: CGFloat { 67.67 * scale }
@@ -148,9 +166,15 @@ struct CaptureScreen: View {
     @ObservedObject var locationService: CaptureLocationService
     @StateObject private var albumSaver = AutoAlbumSaver()
     @StateObject private var energyMonitor = CaptureEnergyMonitor()
+    #if !CAM_CAPTURE_EXTENSION
+    @StateObject private var jotmoAuth = JotmoAuthService.shared
+    @StateObject private var jotmoCloud = JotmoCloudSyncService.shared
+    #endif
     @Environment(\.captureAccess) private var captureAccess
     @ObservedObject private var launchRoute = CameraLaunchRoute.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var captureMode: CameraCaptureMode = .dualPhoto
     @State private var changingSource = false
     @State private var initializedMode = false
@@ -221,11 +245,21 @@ struct CaptureScreen: View {
     @State private var focusDismissTask: Task<Void, Never>?
     @State private var cameraTransitionTask: Task<Void, Never>?
     @State private var cameraTransitionStatusVisible = false
+    @State private var layoutSyncTask: Task<Void, Never>?
+    @State private var lastLayoutSyncAt: TimeInterval = 0
 
     private var cameraCanvas: some View {
         GeometryReader { geometry in
             let previewKind: CaptureKind = camera.isRecording ? .video : kind
-            let chrome = CameraChromeGeometry(size: geometry.size, kind: previewKind, aspect: layout.aspect, landscapeCapture: layout.orientation?.isLandscape == true)
+            let regularCanvas = horizontalSizeClass == .regular && verticalSizeClass == .regular
+            let landscapeCapture = regularCanvas
+                ? geometry.size.width > geometry.size.height
+                : layout.orientation?.isLandscape == true
+            let chrome = CameraChromeGeometry(size: geometry.size, kind: previewKind, aspect: layout.aspect,
+                                              landscapeCapture: landscapeCapture,
+                                              safeAreaInsets: geometry.safeAreaInsets,
+                                              horizontalSizeClass: horizontalSizeClass,
+                                              verticalSizeClass: verticalSizeClass)
 
             let panelLift = optionsPage == .overview ? 0 : min(0,
                 geometry.size.height - optionsHeight - 28 - chrome.shutterDiameter / 2 - chrome.shutterY) * optionsProgress
@@ -385,6 +419,36 @@ struct CaptureScreen: View {
     private var cameraSettings: some View {
         NavigationStack {
             Form {
+                #if !CAM_CAPTURE_EXTENSION
+                Section {
+                    NavigationLink {
+                        JotmoAccountSettingsView(auth: jotmoAuth, cloud: jotmoCloud, library: library)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: jotmoAuth.isBound ? "checkmark.icloud.fill" : "icloud")
+                                .font(.title3)
+                                .foregroundStyle(jotmoAuth.isBound ? .green : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.text(jotmoAuth.isBound ? (jotmoAuth.profile?.displayName ?? "已绑定即我账号") : "绑定即我账号"))
+                                    .foregroundStyle(.primary)
+                                if jotmoAuth.isBound, let quota = jotmoAuth.quota {
+                                    Text(L10n.text("云空间 \(CloudSyncSafety.formatBytes(quota.totalUsedBytes)) / \(CloudSyncSafety.formatBytes(quota.quotaBytes))"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else if jotmoAuth.isBound {
+                                    Text(L10n.text("点击查看共享云空间与释放本地存储"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text(L10n.text("共用 5/50/100GB 云空间，释放手机存储"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("settingsJotmoAccount")
+                } header: {
+                    Text(L10n.text("即我账号与云存储"))
+                }
+                #endif
                 Section {
                     NavigationLink {
                         LanguageSettingsView()
@@ -552,7 +616,7 @@ struct CaptureScreen: View {
             }
         }
         .onChange(of: launchRoute.destination) { _, _ in consumeLaunchRoute() }
-        .onChange(of: layout) { _, value in library.work.userInteracted(); camera.updateLayout(value) }
+        .onChange(of: layout) { _, value in syncLayoutChange(value) }
         .onChange(of: livePhotoEnabled) { _, enabled in
             Task {
                 await camera.setLivePhotoEnabled(enabled)
@@ -761,14 +825,48 @@ struct CaptureScreen: View {
         return .preview
     }
 
+    private func syncLayoutChange(_ value: CameraLayout) {
+        let now = ProcessInfo.processInfo.systemUptime
+        // Coalesce 60 Hz PiP drag samples so continuous dragging does not spam
+        // main-actor work timers and capture-queue dispatches every frame.
+        if now - lastLayoutSyncAt >= 1.0 / 15 {
+            lastLayoutSyncAt = now
+            layoutSyncTask?.cancel(); layoutSyncTask = nil
+            library.work.userInteracted()
+            camera.updateLayout(value)
+            return
+        }
+        layoutSyncTask?.cancel()
+        layoutSyncTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            lastLayoutSyncAt = ProcessInfo.processInfo.systemUptime
+            layoutSyncTask = nil
+            library.work.userInteracted()
+            camera.updateLayout(layout)
+        }
+    }
+
     private func updateAlbumSaving() {
         library.work.setPhase(workPhase)
+        let backgroundDrain = !captureAccess.isLocked && scenePhase == .background && !library.items.isEmpty
+        let isCapturing = camera.isRecording || camera.isStartingVideo || videoStartPending || camera.isTakingPhoto
         albumSaver.update(items: library.items, disk: library.disk,
-                          canWork: captureSceneVisible,
+                          canWork: captureSceneVisible || backgroundDrain,
                           locked: captureAccess.isLocked, energy: energyMonitor.state,
                           pressure: camera.pressureLevel, cameraVisible: captureVisible,
-                          capturing: camera.isRecording || camera.isStartingVideo || videoStartPending || camera.isTakingPhoto,
-                          backgroundWorkAllowed: library.work.allowsBackgroundWork)
+                          capturing: isCapturing,
+                          backgroundWorkAllowed: library.work.allowsBackgroundWork || backgroundDrain)
+        #if !CAM_CAPTURE_EXTENSION
+        jotmoCloud.updateCaptureGate(
+            cameraVisible: captureVisible,
+            capturing: isCapturing,
+            energy: energyMonitor.state,
+            pressure: camera.pressureLevel,
+            items: library.items,
+            disk: library.disk,
+            library: library
+        )
+        #endif
     }
 
     private func capturePreview(size: CGSize) -> some View {
@@ -841,17 +939,7 @@ struct CaptureScreen: View {
     private func topCameraControls(scale: CGFloat) -> some View {
         ZStack {
             if camera.isRecording {
-                HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 7, height: 7)
-                    Text(L10n.text(Self.time(camera.elapsed))).monospacedDigit()
-                        .font(.system(size: 14 * scale, weight: .semibold))
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(.black.opacity(0.5), in: Capsule())
-                .accessibilityIdentifier("recordingTimer")
-                Text(camera.actualVideoProfile.title).font(.caption2).foregroundStyle(.white)
-                    .monospacedDigit()
-                    .offset(y: 31).accessibilityIdentifier("recordingFormat")
+                RecordingTimerControls(camera: camera, scale: scale)
             } else {
                 HStack(spacing: 0) {
                     Button(action: cycleLighting) {
@@ -999,6 +1087,7 @@ struct CaptureScreen: View {
     }
 
     private var savingCount: Int { camera.pendingSaveCount + albumSaver.pendingCount }
+    private var activelySaving: Bool { camera.pendingSaveCount > 0 || albumSaver.isSaving }
     private var saveNeedsAttention: Bool { camera.saveIssue != nil || albumSaver.issue != nil }
 
     private func bottomCameraControls(chrome: CameraChromeGeometry) -> some View {
@@ -1025,11 +1114,12 @@ struct CaptureScreen: View {
                 .frame(width: chrome.bottomDiameter, height: chrome.bottomDiameter)
                 .clipShape(Circle())
                 .overlay {
-                    if savingCount > 0 {
+                    if activelySaving {
                         Circle().strokeBorder(.black.opacity(0.45), lineWidth: 3)
                         ProgressView().tint(.white)
                             .padding(5).background(.black.opacity(0.45), in: Circle())
-                            .accessibilityIdentifier("gallerySaveProgress")
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
@@ -1037,7 +1127,7 @@ struct CaptureScreen: View {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.yellow, .black)
                             .font(.system(size: 16 * chrome.scale))
-                    } else if savingCount > 1 {
+                    } else if savingCount > (activelySaving ? 1 : 0) {
                         Text(L10n.text("\(savingCount)")).font(.system(size: 10 * chrome.scale, weight: .semibold))
                             .padding(4).background(.black.opacity(0.75), in: Capsule())
                     }
@@ -2042,24 +2132,43 @@ struct PIPInteraction: ViewModifier {
     }
 }
 
+private struct RecordingTimerControls: View {
+    @ObservedObject var camera: DualCamera
+    let scale: CGFloat
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 6) {
+                Circle().fill(.red).frame(width: 7, height: 7)
+                Text(L10n.text(CaptureScreen.time(camera.elapsed))).monospacedDigit()
+                    .font(.system(size: 14 * scale, weight: .semibold))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.5), in: Capsule())
+            .accessibilityIdentifier("recordingTimer")
+            Text(camera.actualVideoProfile.title).font(.caption2).foregroundStyle(.white)
+                .monospacedDigit()
+                .offset(y: 31).accessibilityIdentifier("recordingFormat")
+        }
+    }
+}
+
 struct ThumbnailView: View {
-    @AppStorage("cameraLanguage") private var interfaceLanguage = CameraDefaults.string("cameraLanguage")
     let url: URL
     let kind: CaptureKind
     var maximumPixelSize: Int = 800
     @State private var image: UIImage?
     var body: some View {
-        let _ = interfaceLanguage
-        GeometryReader { geometry in
-            Group {
+        Color(white: 0.15)
+            .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
-                else { Color(white: 0.15).overlay { Image(systemName: "photo").foregroundStyle(.secondary) } }
-            }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
-        }
-        .task(id: url) {
-            let loaded = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: maximumPixelSize)
-            if !Task.isCancelled { image = loaded }
-        }
+                else { Image(systemName: "photo").foregroundStyle(.secondary) }
+            }
+            .clipped()
+            .task(id: url) {
+                let loaded = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: maximumPixelSize)
+                if !Task.isCancelled { image = loaded }
+            }
     }
 }
 
