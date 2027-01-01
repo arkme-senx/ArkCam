@@ -12,7 +12,7 @@ final class CaptureWorkScheduler: ObservableObject {
     private var settleTask: Task<Void, Never>?
     private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
-    init(quietInterval: TimeInterval = 0.3) { self.quietInterval = quietInterval }
+    init(quietInterval: TimeInterval = 3.0) { self.quietInterval = quietInterval }
 
     func setPhase(_ value: Phase) {
         guard value != phase else { return }

@@ -121,15 +121,12 @@ struct LibraryScreen: View {
 }
 
 private struct MemoryCard: View {
-    @AppStorage("cameraLanguage") private var interfaceLanguage = "system"
     let item: MemoryItem
     @ObservedObject var library: MediaLibrary
     #if !CAM_CAPTURE_EXTENSION
     @ObservedObject private var jotmoCloud = JotmoCloudSyncService.shared
     #endif
-    @Environment(\.captureAccess) private var captureAccess
     var body: some View {
-        let _ = interfaceLanguage
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
                 if let rear = library.displayThumbnailURL(for: item, front: false),
@@ -138,9 +135,9 @@ private struct MemoryCard: View {
                         let layout = item.layout()
                         let pip = layout.pipRect(in: geometry.size)
                         ZStack(alignment: .topLeading) {
-                            ThumbnailView(url: layout.frontIsPrimary ? front : rear, kind: item.kind)
+                            ThumbnailView(url: layout.frontIsPrimary ? front : rear, kind: item.kind, maximumPixelSize: 640)
                             if layout.isDual {
-                            ThumbnailView(url: layout.frontIsPrimary ? rear : front, kind: item.kind)
+                            ThumbnailView(url: layout.frontIsPrimary ? rear : front, kind: item.kind, maximumPixelSize: 240)
                                 .frame(width: pip.width, height: pip.height)
                                 .clipShape(RoundedRectangle(cornerRadius: geometry.size.width * 0.028))
                                 .overlay(RoundedRectangle(cornerRadius: geometry.size.width * 0.028).strokeBorder(.white, lineWidth: 1))
@@ -149,7 +146,7 @@ private struct MemoryCard: View {
                         }
                     }.accessibilityHidden(true)
                 } else if let url = library.displayThumbnailURL(for: item, front: false) ?? library.displayThumbnailURL(for: item, front: true) {
-                    ThumbnailView(url: url, kind: item.kind)
+                    ThumbnailView(url: url, kind: item.kind, maximumPixelSize: 640)
                 } else {
                     #if !CAM_CAPTURE_EXTENSION
                     if let remoteURL = jotmoCloud.remotePreviewURL(for: item, front: item.layout().frontIsPrimary)

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/thermal-and-60hz-preview-perf.md
 import os
 import Combine
 import AVFoundation
@@ -23,6 +24,53 @@ struct CameraLoadPlan: Equatable {
     let notice: String?
 }
 
+/// Step-down thermal recovery hysteresis. Escalation applies immediately;
+/// recovery waits for the cool-down dwell and steps down one tier at a time.
+/// Firing a timer always clears `recoveryTarget` first so a transient pressure
+/// rebound never blocks subsequent cool-down scheduling.
+struct CameraPressureRecoveryState: Equatable {
+    private(set) var applied: CameraPressureLevel = .normal
+    private(set) var recoveryTarget: CameraPressureLevel?
+
+    enum Action: Equatable {
+        case none
+        case applyImmediate(CameraPressureLevel)
+        case scheduleRecovery(target: CameraPressureLevel)
+    }
+
+    mutating func evaluate(current level: CameraPressureLevel) -> Action {
+        if level < applied {
+            let nextLevel = CameraPressureLevel(rawValue: max(level.rawValue, applied.rawValue - 1)) ?? level
+            guard recoveryTarget != nextLevel else { return .none }
+            recoveryTarget = nextLevel
+            return .scheduleRecovery(target: nextLevel)
+        }
+        recoveryTarget = nil
+        guard level != applied else { return .none }
+        applied = level
+        return .applyImmediate(level)
+    }
+
+    mutating func timerFired(target: CameraPressureLevel, current level: CameraPressureLevel,
+                             wantsRunning: Bool) -> (applied: CameraPressureLevel?, scheduleNext: Bool) {
+        if recoveryTarget == target { recoveryTarget = nil }
+        guard wantsRunning else { return (nil, false) }
+        guard level <= target else {
+            // Re-evaluate if current pressure is still below `applied` (e.g.
+            // critical -> target serious failed? No: level > target means level
+            // rebounded; if still < applied, caller may reschedule).
+            return (nil, level < applied)
+        }
+        applied = target
+        return (target, level < target)
+    }
+
+    mutating func reset(applied level: CameraPressureLevel? = nil) {
+        recoveryTarget = nil
+        if let level { applied = level }
+    }
+}
+
 enum CameraLoadPolicy {
     static func plan(level: CameraPressureLevel, causes: CameraPressureCauses) -> CameraLoadPlan {
         let notice: String?
@@ -40,16 +88,15 @@ enum CameraLoadPolicy {
         }
         switch level {
         case .normal:
-            // Dual-camera photo preview is already a continuous video workload.
-            // Keep the idle cadence below the 30 fps recording path and reduce
-            // the optional rolling Live buffer so the phone has thermal headroom.
-            return CameraLoadPlan(frameRate: 24, liveFrameRate: 10, liveLongEdge: 640, notice: notice)
+            // Every tier divides both 60 Hz (iPhone 15) and 120 Hz ProMotion
+            // displays cleanly (30/20/15/12), eliminating 3:2 pulldown judder.
+            return CameraLoadPlan(frameRate: 30, liveFrameRate: 10, liveLongEdge: 640, notice: notice)
         case .fair:
-            return CameraLoadPlan(frameRate: 22, liveFrameRate: 8, liveLongEdge: 560, notice: nil)
+            return CameraLoadPlan(frameRate: 20, liveFrameRate: 6, liveLongEdge: 540, notice: nil)
         case .serious:
-            return CameraLoadPlan(frameRate: 20, liveFrameRate: 6, liveLongEdge: 480, notice: notice)
+            return CameraLoadPlan(frameRate: 15, liveFrameRate: 5, liveLongEdge: 480, notice: notice)
         case .critical, .shutdown:
-            return CameraLoadPlan(frameRate: 15, liveFrameRate: 4, liveLongEdge: 400, notice: notice)
+            return CameraLoadPlan(frameRate: 12, liveFrameRate: 4, liveLongEdge: 400, notice: notice)
         }
     }
 }
@@ -125,6 +172,11 @@ enum CameraStabilizationPolicy {
         if target == .preview { return [.previewOptimized] }
         if #available(iOS 26.0, *) { return [.lowLatency, .standard] }
         return [.standard]
+    }
+
+    static func requiresVideoStabilization(stabilizationEnabled: Bool, videoMode: Bool,
+                                           liveBufferingEnabled: Bool, recording: Bool) -> Bool {
+        stabilizationEnabled && (videoMode || liveBufferingEnabled || recording)
     }
 
     static func preferred(for target: Target, connectionSupported: Bool,
@@ -411,9 +463,14 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     private func restorePhotoFormat() {
-        guard activeVideoProfile != nil, recording == nil, photoCapture == nil else { return }
+        guard recording == nil, photoCapture == nil else { return }
+        guard activeVideoProfile != nil else {
+            refreshAllStabilization()
+            return
+        }
         if recordingReusesPhotoFormat {
             recordingReusesPhotoFormat = false; activeVideoProfile = nil
+            refreshAllStabilization()
             applyLoadPlan(CameraLoadPolicy.plan(level: appliedPressureLevel, causes: []), level: appliedPressureLevel, force: true)
             refreshLiveBuffer()
             return
@@ -512,7 +569,7 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     // Capture-queue state. Keep the renderer's target cadence alongside the
     // applied load plan so the per-sample preview path does not rebuild the
     // same policy value for every camera frame.
-    private var previewDisplayFrameRate: Double = 24
+    private var previewDisplayFrameRate: Double = 30
     private var rearDisplayedFrames = 0
     private var frontDisplayedFrames = 0
     private let queue = DispatchQueue(label: "cam.capture", qos: .userInitiated)
@@ -805,10 +862,11 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     #endif
     private var pressureSnapshots: [String: (level: CameraPressureLevel, causes: CameraPressureCauses)] = [:]
     private var appliedPressureLevel: CameraPressureLevel = .normal
+    private var pressureRecovery = CameraPressureRecoveryState()
     private var systemEnergy = CaptureEnergyState.current
-    private var recoveryTarget: CameraPressureLevel?
     private var pressureNoticeWorkItem: DispatchWorkItem?
     private var pressureRecoveryWorkItem: DispatchWorkItem?
+    private var microphoneReleaseWorkItem: DispatchWorkItem?
     private var lastElapsedUpdate: Double = 0
     #if !CAM_CAPTURE_EXTENSION
     private var backgroundSaveTask: UIBackgroundTaskIdentifier = .invalid
@@ -1937,8 +1995,9 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             startupSignpost = nil
             publish { $0.previewReady = false }
             wantsRunning = false
-            pressureRecoveryWorkItem?.cancel(); recoveryTarget = nil
+            pressureRecoveryWorkItem?.cancel(); pressureRecoveryWorkItem = nil; pressureRecovery.reset()
             pressureNoticeWorkItem?.cancel()
+            microphoneReleaseWorkItem?.cancel(); microphoneReleaseWorkItem = nil
             deferredLensSwitch?.cancel(); deferredLensSwitch = nil; deferredLensID = nil
             zoomVerification?.cancel()
             wantsTorch = false
@@ -2690,25 +2749,42 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     private func updateCaptureLoad(level: CameraPressureLevel, causes: CameraPressureCauses) {
         guard wantsRunning else { return }
-        if level < appliedPressureLevel {
-            guard recoveryTarget != level else { return }
+        switch pressureRecovery.evaluate(current: level) {
+        case .none:
+            if level >= appliedPressureLevel {
+                pressureRecoveryWorkItem?.cancel(); pressureRecoveryWorkItem = nil
+                if level < .serious {
+                    pressureNoticeWorkItem?.cancel()
+                    publish { $0.cameraLoadNotice = nil }
+                }
+            }
+            return
+        case .scheduleRecovery(let nextLevel):
             pressureRecoveryWorkItem?.cancel()
-            recoveryTarget = level
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.wantsRunning, self.combinedPressure <= level else { return }
-                self.recoveryTarget = nil
+                guard let self else { return }
                 self.pressureRecoveryWorkItem = nil
-                let plan = CameraLoadPolicy.plan(level: level, causes: causes)
-                self.applyLoadPlan(plan, level: level)
-                self.pressureNoticeWorkItem?.cancel()
-                self.publish { $0.cameraLoadNotice = plan.notice }
+                let outcome = self.pressureRecovery.timerFired(
+                    target: nextLevel, current: self.combinedPressure, wantsRunning: self.wantsRunning)
+                if let applied = outcome.applied {
+                    var currentCauses = self.pressureSnapshots.values.reduce(into: CameraPressureCauses()) { $0.formUnion($1.causes) }
+                    if self.systemEnergy.thermal != .nominal { currentCauses.insert(.thermal) }
+                    let plan = CameraLoadPolicy.plan(level: applied, causes: currentCauses)
+                    self.applyLoadPlan(plan, level: applied)
+                    self.pressureNoticeWorkItem?.cancel()
+                    self.publish { $0.cameraLoadNotice = plan.notice }
+                }
+                if outcome.scheduleNext {
+                    self.updateCombinedPressure()
+                }
             }
             pressureRecoveryWorkItem = work
-            queue.asyncAfter(deadline: .now() + 12, execute: work)
+            queue.asyncAfter(deadline: .now() + 18, execute: work)
             return
+        case .applyImmediate(let escalated):
+            pressureRecoveryWorkItem?.cancel(); pressureRecoveryWorkItem = nil
+            applyLoadPlan(CameraLoadPolicy.plan(level: escalated, causes: causes), level: escalated)
         }
-        pressureRecoveryWorkItem?.cancel(); pressureRecoveryWorkItem = nil; recoveryTarget = nil
-        applyLoadPlan(CameraLoadPolicy.plan(level: level, causes: causes), level: level)
         pressureNoticeWorkItem?.cancel()
         guard level >= .serious else { publish { $0.cameraLoadNotice = nil }; return }
         let plan = CameraLoadPolicy.plan(level: level, causes: causes)
@@ -2725,6 +2801,7 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private func applyLoadPlan(_ plan: CameraLoadPlan, level: CameraPressureLevel, force: Bool = false) {
         guard force || appliedPressureLevel != level else { return }
         appliedPressureLevel = level
+        pressureRecovery.reset(applied: level)
         previewDisplayFrameRate = Double(plan.frameRate)
         publish { $0.pressureLevel = level }
         liveBuffer.configure(maxFramesPerSecond: plan.liveFrameRate, maxLongEdge: plan.liveLongEdge)
@@ -2773,7 +2850,7 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     private func supportedFrameRate(near target: Int32, device: AVCaptureDevice) -> Int32? {
-        let candidates = [target, 30, 24, 20, 15, 10].filter { $0 <= target }
+        let candidates = [target, 30, 24, 20, 15, 12, 10].filter { $0 <= target }
         return candidates.first { rate in
             device.activeFormat.videoSupportedFrameRateRanges.contains {
                 $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate)
@@ -2854,15 +2931,26 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         orient(connection, mirrored: mirrored)
     }
 
+    private func refreshAllStabilization() {
+        for (device, preview, output) in [(rearDevice, rearPreview, rearVideo), (frontDevice, frontPreview, frontVideo)] {
+            if let device { configureStabilization(device: device, preview: preview, output: output) }
+        }
+    }
+
     private func configureStabilization(device: AVCaptureDevice, preview: AVCaptureVideoPreviewLayer,
                                          output: AVCaptureVideoDataOutput) {
+        let wantsVideoStabilization = CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: stabilizationEnabled,
+            videoMode: captureVideoMode,
+            liveBufferingEnabled: liveBufferingEnabled,
+            recording: recording != nil || recordingStartID != nil)
         for (connection, target) in [(preview.connection, CameraStabilizationPolicy.Target.preview),
                                      (output.connection(with: .video), .recording)] {
             guard let connection else { continue }
-            connection.preferredVideoStabilizationMode = stabilizationEnabled ? CameraStabilizationPolicy.preferred(
+            connection.preferredVideoStabilizationMode = wantsVideoStabilization ? CameraStabilizationPolicy.preferred(
                 for: target, connectionSupported: connection.isVideoStabilizationSupported,
                 formatSupports: device.activeFormat.isVideoStabilizationModeSupported) : .off
-            if target == .recording, captureVideoMode, stabilizationEnabled, enhancedStabilizationRequested,
+            if target == .recording, captureVideoMode, wantsVideoStabilization, enhancedStabilizationRequested,
                connection.isVideoStabilizationSupported, devices.allSatisfy({ $0.activeFormat.isVideoStabilizationModeSupported(.cinematic) }) {
                 connection.preferredVideoStabilizationMode = .cinematic
             }
@@ -3067,13 +3155,14 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                     return
                 }
                 liveBufferingEnabled = enabled
+                refreshAllStabilization()
                 refreshLiveBuffer()
                 if enabled && audioGranted {
                     do { try addMicrophone() }
                     catch { publish { $0.message = "Live Photo 可以拍摄，但暂时没有声音：\(error.localizedDescription)" } }
                 } else if !enabled, recording == nil {
                     warmRecordingResources()
-                    removeMicrophone()
+                    scheduleMicrophoneReleaseIfIdle()
                 }
                 #if DEBUG
                 print("Cam custom Live buffering: enabled=\(enabled) audio=\(audioInput != nil)")
@@ -3292,12 +3381,16 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                     do {
                         refreshRearZoomRange(video: true)
                         try prepareVideoFormat()
+                        refreshAllStabilization()
                         trace.mark("format")
                         try addMicrophone()
                         trace.mark("microphone")
                         guard !request.isCancelled else {
                             resolveVideoStart(false)
+                            removeMicrophone()
                             if !captureVideoMode { restorePhotoFormat() }
+                            else { refreshAllStabilization() }
+                            refreshRearZoomRange(video: captureVideoMode)
                             return
                         }
                         let metadata = metadataProvider.snapshot(cameras: devices, maximumPastLocationAge: 5 * 60)
@@ -3448,9 +3541,10 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 }
             }
         }
-        // The old writer no longer consumes samples. Its asynchronous completion
-        // must never remove the microphone or change the next recording's format.
-        removeMicrophone()
+        // The old writer no longer consumes samples. Keep the microphone warm
+        // briefly after QuickTake so back-to-back clips avoid rebuilding audio,
+        // then release AVAudioSession when idle in still-photo mode.
+        scheduleMicrophoneReleaseIfIdle()
         refreshRearZoomRange(video: captureVideoMode)
         if !captureVideoMode { restorePhotoFormat() }
         else { applyLoadPlan(CameraLoadPolicy.plan(level: appliedPressureLevel, causes: []), level: appliedPressureLevel, force: true) }
@@ -3458,6 +3552,7 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     private func addMicrophone() throws {
+        microphoneReleaseWorkItem?.cancel(); microphoneReleaseWorkItem = nil
         guard audioInput == nil else { return }
         let audioSession = AVAudioSession.sharedInstance()
         try audioSession.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker])
@@ -3485,21 +3580,32 @@ final class DualCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         guard configured, wantsRunning, recording == nil else { return }
         let profile = captureIsDual ? dualVideoProfile : singleVideoProfile
         for device in devices { _ = videoFormat(for: device, profile: profile) }
-        guard !captureVideoMode,
-              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
-        // QuickTake is an implicit video transition from the photo shutter. Keep
-        // the audio input attached while the photo camera is visible so the
-        // first drag does not have to rebuild the AVCapture graph on the capture
-        // queue. No samples are retained while the Live Photo buffer is off;
-        // pause/background still releases the input below.
-        try? addMicrophone()
+        // Re-attach authorized audio when Live Photo buffering is actively
+        // enabled (e.g. after a dual <-> single session switch), while keeping
+        // AVAudioSession idle during still-photo viewfinder when Live is off.
+        if !captureVideoMode, liveBufferingEnabled,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            try? addMicrophone()
+        }
+    }
+
+    private func scheduleMicrophoneReleaseIfIdle(after seconds: Double = 8.0) {
+        microphoneReleaseWorkItem?.cancel(); microphoneReleaseWorkItem = nil
+        guard audioInput != nil, recording == nil, recordingStartID == nil, !liveBufferingEnabled else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.microphoneReleaseWorkItem = nil
+            self.removeMicrophone()
+        }
+        microphoneReleaseWorkItem = work
+        queue.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     private func removeMicrophone(force: Bool = false) {
-        // Keep authorized audio warm in photo mode for QuickTake. The explicit
-        // force path is used when leaving the camera or entering the background.
-        if !force && (recording != nil || recordingStartID != nil || liveBufferingEnabled ||
-                      (wantsRunning && !captureVideoMode)) { return }
+        microphoneReleaseWorkItem?.cancel(); microphoneReleaseWorkItem = nil
+        // Keep the audio graph attached only while a recorder or Live buffer
+        // needs it; pause/background always releases immediately via force.
+        if !force && (recording != nil || recordingStartID != nil || liveBufferingEnabled) { return }
         if let audioInput {
             session.beginConfiguration()
             session.removeOutput(audioOutput)

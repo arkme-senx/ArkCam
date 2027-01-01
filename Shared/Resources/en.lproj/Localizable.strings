@@ -441,3 +441,4 @@
 "（当前 %@ fps）" = "(currently %@ fps)";
 
 "相册保存状态：正在读取…" = "Reading album save status…";
+"离开取景或进入回忆后继续保存" = "Open Memories or leave camera to continue saving";
