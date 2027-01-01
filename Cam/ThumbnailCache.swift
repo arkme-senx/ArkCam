@@ -76,7 +76,9 @@ actor ThumbnailCache {
 
     private nonisolated static func decode(url: URL, kind: CaptureKind, maximumPixelSize: Int) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
-        if kind == .photo {
+        let ext = url.pathExtension.lowercased()
+        let isImageFile = ["jpg", "jpeg", "heic", "heif", "png"].contains(ext)
+        if kind == .photo || isImageFile {
             return autoreleasepool {
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                       let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [

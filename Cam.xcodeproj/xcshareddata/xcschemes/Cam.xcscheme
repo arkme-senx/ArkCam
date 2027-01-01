@@ -14,7 +14,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "9E9F7DEB3A3F75650AE865EF"
+               BlueprintIdentifier = "16E51CEB1C70275F8B05B775"
                BuildableName = "Cam.app"
                BlueprintName = "Cam"
                ReferencedContainer = "container:Cam.xcodeproj">
@@ -30,7 +30,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9E9F7DEB3A3F75650AE865EF"
+            BlueprintIdentifier = "16E51CEB1C70275F8B05B775"
             BuildableName = "Cam.app"
             BlueprintName = "Cam"
             ReferencedContainer = "container:Cam.xcodeproj">
@@ -41,7 +41,7 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "90B33A3650A5954935EF6CF3"
+               BlueprintIdentifier = "9854973886A81C5C5A6CE568"
                BuildableName = "CamTests.xctest"
                BlueprintName = "CamTests"
                ReferencedContainer = "container:Cam.xcodeproj">
@@ -51,7 +51,7 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "C5DFFE6A766DEFE9A14B9E4E"
+               BlueprintIdentifier = "D1BDEFEB603A83819C97D878"
                BuildableName = "CamUITests.xctest"
                BlueprintName = "CamUITests"
                ReferencedContainer = "container:Cam.xcodeproj">
@@ -73,7 +73,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9E9F7DEB3A3F75650AE865EF"
+            BlueprintIdentifier = "16E51CEB1C70275F8B05B775"
             BuildableName = "Cam.app"
             BlueprintName = "Cam"
             ReferencedContainer = "container:Cam.xcodeproj">
@@ -90,7 +90,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9E9F7DEB3A3F75650AE865EF"
+            BlueprintIdentifier = "16E51CEB1C70275F8B05B775"
             BuildableName = "Cam.app"
             BlueprintName = "Cam"
             ReferencedContainer = "container:Cam.xcodeproj">
