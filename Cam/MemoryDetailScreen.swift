@@ -1,4 +1,7 @@
 import SwiftUI
+#if !CAM_CAPTURE_EXTENSION
+import AVKit
+#endif
 
 struct MemoryDetailScreen: View {
     @ObservedObject var albumSaver: AutoAlbumSaver
@@ -23,6 +26,13 @@ struct MemoryDetailScreen: View {
     @State private var showExportOptions = false
     @State private var showAlbumStatus = false
     @State private var exportSnapshot: MemoryItem?
+    #if !CAM_CAPTURE_EXTENSION
+    @ObservedObject private var jotmoCloud = JotmoCloudSyncService.shared
+    @State private var cloudStreamPlayer: AVPlayer?
+    @State private var showDeleteOptions = false
+    @State private var showPullConfirm = false
+    @State private var cloudActionNotice: String?
+    #endif
     @Namespace private var dragSpace
 
     init(item: MemoryItem, library: MediaLibrary, albumSaver: AutoAlbumSaver) {
@@ -39,6 +49,38 @@ struct MemoryDetailScreen: View {
         let _ = interfaceLanguage
         VStack(spacing: 0) {
             if chromeVisible { topBar.transition(.opacity) }
+            #if !CAM_CAPTURE_EXTENSION
+            if isCloudOffloaded, item.kind == .video, let stream = cloudStreamPlayer {
+                VideoPlayer(player: stream)
+                    .id(item.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        if chromeVisible { offloadedPullPill }
+                    }
+            } else {
+                MemoryZoomView(aspectRatio: item.aspectRatio, editing: isEditingLayout,
+                               liveEnabled: item.isLivePhoto && player.isReady,
+                               onTap: toggleChrome, onStep: step, onLivePress: setLivePlayback) {
+                    mediaSurface
+                }
+                .id(item.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topLeading) {
+                    if chromeVisible, item.isLivePhoto, !isEditingLayout {
+                        Label(L10n.text(player.isReady ? "按住播放" : "正在准备 LIVE"), systemImage: "livephoto")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(12).allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if chromeVisible, isCloudOffloaded {
+                        offloadedPullPill
+                    }
+                }
+            }
+            #else
             MemoryZoomView(aspectRatio: item.aspectRatio, editing: isEditingLayout,
                            liveEnabled: item.isLivePhoto && player.isReady,
                            onTap: toggleChrome, onStep: step, onLivePress: setLivePlayback) {
@@ -55,6 +97,7 @@ struct MemoryDetailScreen: View {
                         .padding(12).allowsHitTesting(false)
                 }
             }
+            #endif
             if chromeVisible {
                 VStack(spacing: 6) {
                     if item.kind == .video, item.isComplete { playbackControls }
@@ -74,9 +117,19 @@ struct MemoryDetailScreen: View {
         .preferredColorScheme(.dark)
         .task(id: item.id) { await prepareMedia() }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { livePressing = false; player.pause() }
+            if phase != .active {
+                livePressing = false; player.pause()
+                #if !CAM_CAPTURE_EXTENSION
+                cloudStreamPlayer?.pause()
+                #endif
+            }
         }
-        .onDisappear { cancelInteractions(); player.unload() }
+        .onDisappear {
+            cancelInteractions(); player.unload()
+            #if !CAM_CAPTURE_EXTENSION
+            cloudStreamPlayer?.pause(); cloudStreamPlayer = nil
+            #endif
+        }
         .sheet(isPresented: $showInformation) { informationSheet }
         .sheet(isPresented: $showAlbumStatus) { AlbumSaveStatusSheet(item: item, saver: albumSaver) }
         .alert(L10n.text("保存到相册"), isPresented: Binding(get: { exporter.message != nil }, set: { if !$0 { exporter.message = nil } })) {
@@ -85,6 +138,49 @@ struct MemoryDetailScreen: View {
         .alert(L10n.text("回看提示"), isPresented: Binding(get: { editError != nil || player.error != nil }, set: { if !$0 { editError = nil; player.error = nil } })) {
             Button(L10n.text("知道了")) { editError = nil; player.error = nil }
         } message: { Text(L10n.text(editError ?? player.error ?? "")) }
+        #if !CAM_CAPTURE_EXTENSION
+        .alert(L10n.text("云端同步提示"), isPresented: Binding(get: { cloudActionNotice != nil }, set: { if !$0 { cloudActionNotice = nil } })) {
+            Button(L10n.text("知道了")) { cloudActionNotice = nil }
+        } message: { Text(L10n.text(cloudActionNotice ?? "")) }
+        .confirmationDialog(L10n.text("需要先回拉原片"), isPresented: $showPullConfirm, titleVisibility: .visible) {
+            Button(L10n.text("立即回拉原片（约 \(CloudSyncSafety.formatBytes(jotmoCloud.expectedRemoteBytes(for: item)))）")) {
+                Task { await pullOriginals() }
+            }
+            Button(L10n.text("取消"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("本机原片已释放，回拉双路原片后可重新调整布局或导出高清原片到相册。"))
+        }
+        .confirmationDialog(L10n.text("管理回忆存储"), isPresented: $showDeleteOptions, titleVisibility: .visible) {
+            if !isCloudOffloaded {
+                Button(L10n.text("仅释放本机原片（保留云端与缩略图）")) {
+                    Task {
+                        do {
+                            let freed = try await jotmoCloud.reclaimSingle(item: item, library: library)
+                            cloudActionNotice = "已释放本机原片，腾出 \(CloudSyncSafety.formatBytes(freed))。"
+                        } catch {
+                            cloudActionNotice = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            if jotmoCloud.records[item.id] != nil && jotmoCloud.auth.isBound {
+                Button(L10n.text("从本机和即我云空间彻底删除"), role: .destructive) {
+                    Task {
+                        do {
+                            let res = try await jotmoCloud.deleteFromCloudAndLocal(item: item, library: library)
+                            cloudActionNotice = "已彻底删除并退还 \(CloudSyncSafety.formatBytes(res.freedBytes)) 云空间。"
+                            dismiss()
+                        } catch {
+                            cloudActionNotice = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            Button(L10n.text("取消"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("彻底删除将同时移除云端原片并退还即我共享云空间（不影响系统相册或即我快记中的文件）。"))
+        }
+        #endif
     }
 
     private var topBar: some View {
@@ -155,6 +251,19 @@ struct MemoryDetailScreen: View {
                         }.coordinateSpace(name: dragSpace)
                     }
                 } else {
+                    #if !CAM_CAPTURE_EXTENSION
+                    if isCloudOffloaded {
+                        offloadedMediaSurface(size: geometry.size)
+                    } else {
+                        ZStack(alignment: .bottom) {
+                            if let url = library.renderURL(for: item, front: false) ?? library.renderURL(for: item, front: true) {
+                                ThumbnailView(url: url, kind: item.kind, maximumPixelSize: 4096)
+                            }
+                            Text(L10n.text(item.captureNote ?? "两路原片不完整，暂时无法合成。"))
+                                .font(.callout).padding().background(.black.opacity(0.7))
+                        }
+                    }
+                    #else
                     ZStack(alignment: .bottom) {
                         if let url = library.renderURL(for: item, front: false) ?? library.renderURL(for: item, front: true) {
                             ProgressiveDetailPhotoView(url: url, kind: item.kind)
@@ -162,6 +271,7 @@ struct MemoryDetailScreen: View {
                         Text(L10n.text(item.captureNote ?? "两路原片不完整，暂时无法合成。"))
                             .font(.callout).padding().background(.black.opacity(0.7))
                     }
+                    #endif
                 }
             }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
         }
@@ -215,7 +325,7 @@ struct MemoryDetailScreen: View {
             }
             .accessibilityLabel(L10n.text(captureAccess.isLocked ? "解锁后保存到相册" : "保存到相册"))
             .accessibilityIdentifier("saveToPhotos")
-            .disabled(exporter.isExporting || ManualAlbumExport.availableModes(for: item, disk: library.disk).isEmpty)
+            .disabled(exporter.isExporting || (!isCloudOffloaded && ManualAlbumExport.availableModes(for: item, disk: library.disk).isEmpty))
             .confirmationDialog(L10n.text("保存到相册"), isPresented: $showExportOptions,
                                 titleVisibility: .visible, presenting: exportSnapshot) { snapshot in
                 ForEach(ManualAlbumExport.availableModes(for: snapshot, disk: library.disk)) { mode in
@@ -227,6 +337,9 @@ struct MemoryDetailScreen: View {
             Spacer()
             if item.capturedLayout.isDual {
                 Button {
+                    #if !CAM_CAPTURE_EXTENSION
+                    if isCloudOffloaded { showPullConfirm = true; return }
+                    #endif
                     livePressing = false
                     if item.isLivePhoto { player.pause() }
                     isEditingLayout.toggle()
@@ -240,6 +353,17 @@ struct MemoryDetailScreen: View {
             Spacer()
             SystemPhotosButton().labelStyle(.iconOnly).frame(width: 44, height: 44)
             Spacer()
+            #if !CAM_CAPTURE_EXTENSION
+            if jotmoCloud.records[item.id] != nil || !isCloudOffloaded {
+                Button { showDeleteOptions = true } label: {
+                    Image(systemName: "trash").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(L10n.text("管理回忆存储"))
+                .accessibilityIdentifier("manageMemoryStorage")
+                .disabled(exporter.isExporting)
+                Spacer()
+            }
+            #endif
             Button { showInformation = true } label: { Image(systemName: "info.circle").frame(width: 48, height: 44) }
                 .accessibilityLabel(L10n.text("拍摄信息")).accessibilityIdentifier("showCaptureInfo")
                 .disabled(exporter.isExporting)
@@ -292,19 +416,54 @@ struct MemoryDetailScreen: View {
         videoLayoutFrameTask?.cancel(); videoLayoutFrameTask = nil
         videoLayoutFrames = nil; resumeAfterLayoutDrag = false
         livePressing = false; isDraggingLayout = false
+        #if !CAM_CAPTURE_EXTENSION
+        cloudStreamPlayer?.pause(); cloudStreamPlayer = nil
+        #endif
+    }
+
+    private var isCloudOffloaded: Bool {
+        #if !CAM_CAPTURE_EXTENSION
+        if library.disk.isCloudOffloaded(item.id) { return true }
+        let hasLocal = library.renderURL(for: item, front: false) != nil || library.renderURL(for: item, front: true) != nil
+        return !hasLocal && jotmoCloud.records[item.id] != nil
+        #else
+        return false
+        #endif
     }
 
     private func prepareMedia() async {
         if item.kind == .video,
            let rear = library.renderURL(for: item, front: false), let front = library.renderURL(for: item, front: true) {
             await player.load(item, rear: rear, front: front)
+            return
         } else if item.isLivePhoto,
                   let rear = library.renderURL(for: item, front: false, live: true), let front = library.renderURL(for: item, front: true, live: true) {
             await player.load(item, rear: rear, front: front)
+            return
         }
+        #if !CAM_CAPTURE_EXTENSION
+        let targetID = item.id
+        if isCloudOffloaded, jotmoCloud.auth.isBound {
+            if let detail = try? await jotmoCloud.refreshRemoteDetail(for: item),
+               !Task.isCancelled,
+               item.id == targetID,
+               item.kind == .video {
+                let primaryKey = item.layout().frontIsPrimary ? CloudSlotKind.front.rawValue : CloudSlotKind.rear.rawValue
+                let fallbackKey = item.layout().frontIsPrimary ? CloudSlotKind.rear.rawValue : CloudSlotKind.front.rawValue
+                if let raw = detail.slots[primaryKey]?.downloadURL ?? detail.slots[fallbackKey]?.downloadURL,
+                   let url = URL(string: raw),
+                   CloudSyncSafety.isTrustedHTTPSURL(url) {
+                    cloudStreamPlayer = AVPlayer(url: url)
+                }
+            }
+        }
+        #endif
     }
 
     private func chooseExportMode() {
+        #if !CAM_CAPTURE_EXTENSION
+        if isCloudOffloaded { showPullConfirm = true; return }
+        #endif
         livePressing = false; player.pause()
         exportSnapshot = item
         Task {
@@ -314,6 +473,79 @@ struct MemoryDetailScreen: View {
             } else { showExportOptions = true }
         }
     }
+
+    #if !CAM_CAPTURE_EXTENSION
+    @ViewBuilder
+    private func offloadedMediaSurface(size: CGSize) -> some View {
+        ZStack(alignment: .bottom) {
+            if item.kind == .video, let stream = cloudStreamPlayer {
+                VideoPlayer(player: stream)
+                    .frame(width: size.width, height: size.height)
+            } else if let rear = library.displayThumbnailURL(for: item, front: false),
+                      let front = library.displayThumbnailURL(for: item, front: true) {
+                DualFrameView(layout: .constant(item.layout()), interactionEnabled: false) {
+                    ThumbnailView(url: rear, kind: .photo, maximumPixelSize: 1280)
+                } front: {
+                    ThumbnailView(url: front, kind: .photo, maximumPixelSize: 1280)
+                }
+                .allowsHitTesting(false)
+            } else if let remote = jotmoCloud.remotePreviewURL(for: item, front: item.layout().frontIsPrimary)
+                        ?? jotmoCloud.remotePreviewURL(for: item, front: !item.layout().frontIsPrimary) {
+                AsyncImage(url: remote) { image in
+                    image.resizable().scaledToFit()
+                } placeholder: {
+                    ProgressView().tint(.white)
+                }
+            } else if let thumb = library.displayThumbnailURL(for: item, front: false) ?? library.displayThumbnailURL(for: item, front: true) {
+                ThumbnailView(url: thumb, kind: .photo, maximumPixelSize: 1280)
+            } else {
+                Color(white: 0.1).overlay {
+                    Image(systemName: "icloud").font(.largeTitle).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var offloadedPullPill: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "icloud.fill").foregroundStyle(.blue)
+            Text(L10n.text("已释放本机原片"))
+                .font(.caption.weight(.medium))
+            Spacer(minLength: 4)
+            Button {
+                Task { await pullOriginals() }
+            } label: {
+                if jotmoCloud.downloadingIDs.contains(item.id) {
+                    ProgressView().scaleEffect(0.75)
+                } else {
+                    Text(L10n.text("回拉原片 \(CloudSyncSafety.formatBytes(jotmoCloud.expectedRemoteBytes(for: item)))"))
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .foregroundStyle(.white)
+            .controlSize(.small)
+            .disabled(jotmoCloud.downloadingIDs.contains(item.id))
+            .accessibilityIdentifier("pullCloudOriginalsButton")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 12).padding(.bottom, 12)
+    }
+
+    private func pullOriginals() async {
+        do {
+            cloudStreamPlayer?.pause()
+            cloudStreamPlayer = nil
+            let restored = try await jotmoCloud.downloadOriginals(for: item, library: library)
+            item = restored
+            await prepareMedia()
+        } catch {
+            cloudActionNotice = error.localizedDescription
+        }
+    }
+    #endif
 
     private func videoGestureOverlay(size: CGSize) -> some View {
         let pip = layout.wrappedValue.pipRect(in: size)
@@ -421,12 +653,12 @@ struct MemoryStripThumbnail: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if let rear = library.renderURL(for: item, front: false), let front = library.renderURL(for: item, front: true) {
+            if let rear = library.displayThumbnailURL(for: item, front: false), let front = library.displayThumbnailURL(for: item, front: true) {
                 DualFrameView(layout: .constant(item.layout()), interactionEnabled: false) {
                     ThumbnailView(url: rear, kind: item.kind, maximumPixelSize: 160)
                 } front: { ThumbnailView(url: front, kind: item.kind, maximumPixelSize: 160) }
                 .allowsHitTesting(false)
-            } else if let url = library.renderURL(for: item, front: false) ?? library.renderURL(for: item, front: true) {
+            } else if let url = library.displayThumbnailURL(for: item, front: false) ?? library.displayThumbnailURL(for: item, front: true) {
                 ThumbnailView(url: url, kind: item.kind, maximumPixelSize: 160)
             } else { Color(white: 0.15) }
             if item.kind == .video || item.isLivePhoto {

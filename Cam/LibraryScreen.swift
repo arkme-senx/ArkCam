@@ -4,6 +4,9 @@ struct LibraryScreen: View {
     @AppStorage("cameraLanguage") private var interfaceLanguage = "system"
     @ObservedObject var library: MediaLibrary
     @ObservedObject var albumSaver: AutoAlbumSaver
+    #if !CAM_CAPTURE_EXTENSION
+    @ObservedObject private var jotmoCloud = JotmoCloudSyncService.shared
+    #endif
     @Environment(\.captureAccess) private var captureAccess
     @Environment(\.dismiss) private var dismiss
     @State private var unlockError: String?
@@ -25,8 +28,24 @@ struct LibraryScreen: View {
                             HStack {
                                 Text(L10n.text("\(library.items.count) 条回忆")).font(.subheadline).foregroundStyle(.secondary)
                                 Spacer()
+                                #if !CAM_CAPTURE_EXTENSION
+                                if jotmoCloud.isSyncingList {
+                                    ProgressView().scaleEffect(0.7)
+                                } else if jotmoCloud.auth.isBound {
+                                    Label(L10n.text(jotmoCloud.storageBreakdown.offloadedCount > 0 ? "已释放 \(jotmoCloud.storageBreakdown.offloadedCount) 条" : "已连即我云"), systemImage: "icloud")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Label(L10n.text("原片已保留"), systemImage: "square.stack.3d.up").font(.caption).foregroundStyle(.secondary)
+                                }
+                                #else
                                 Label(L10n.text("原片已保留"), systemImage: "square.stack.3d.up").font(.caption).foregroundStyle(.secondary)
+                                #endif
                             }
+                            #if !CAM_CAPTURE_EXTENSION
+                            if let msg = jotmoCloud.routeUnavailableMessage {
+                                Text(L10n.text(msg)).font(.caption).foregroundStyle(.orange)
+                            }
+                            #endif
                             LazyVGrid(columns: columns, spacing: 20) {
                                 ForEach(library.items) { item in
                                     NavigationLink { MemoryDetailScreen(item: item, library: library, albumSaver: albumSaver) } label: {
@@ -34,6 +53,17 @@ struct LibraryScreen: View {
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("memory-\(item.kind.rawValue)")
+                                    #if !CAM_CAPTURE_EXTENSION
+                                    .overlay(alignment: .topLeading) {
+                                        let badge = jotmoCloud.badgeState(for: item)
+                                        if badge.showsInLibrary {
+                                            CloudStatusBadge(state: badge)
+                                                .padding(.leading, 7).padding(.top, 11)
+                                                .allowsHitTesting(false)
+                                                .accessibilityIdentifier("cloudStatus-\(item.id.uuidString)")
+                                        }
+                                    }
+                                    #endif
                                     .overlay(alignment: .topTrailing) {
                                         Button { statusItem = item } label: { AlbumStatusBadge(state: albumSaver.state(for: item)) }
                                             .frame(minHeight: 44).contentShape(Rectangle())
@@ -45,8 +75,21 @@ struct LibraryScreen: View {
                             }
                         }.padding(16)
                     }
+                    #if !CAM_CAPTURE_EXTENSION
+                    .refreshable {
+                        await jotmoCloud.syncCloudMemories(library: library)
+                    }
+                    #endif
                 }
             }
+            #if !CAM_CAPTURE_EXTENSION
+            .task {
+                jotmoCloud.reloadLocalRecords(for: library.items, disk: library.disk)
+                if jotmoCloud.auth.isBound {
+                    await jotmoCloud.syncCloudMemories(library: library)
+                }
+            }
+            #endif
             .background(Color(white: 0.055))
             .navigationTitle(L10n.text(captureAccess.isLocked ? "本次拍摄" : "我们的回忆"))
             .safeAreaInset(edge: .bottom) {
@@ -80,10 +123,14 @@ struct LibraryScreen: View {
 private struct MemoryCard: View {
     let item: MemoryItem
     @ObservedObject var library: MediaLibrary
+    #if !CAM_CAPTURE_EXTENSION
+    @ObservedObject private var jotmoCloud = JotmoCloudSyncService.shared
+    #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
-                if let rear = library.renderURL(for: item, front: false), let front = library.renderURL(for: item, front: true) {
+                if let rear = library.displayThumbnailURL(for: item, front: false),
+                   let front = library.displayThumbnailURL(for: item, front: true) {
                     GeometryReader { geometry in
                         let layout = item.layout()
                         let pip = layout.pipRect(in: geometry.size)
@@ -98,10 +145,23 @@ private struct MemoryCard: View {
                             }
                         }
                     }.accessibilityHidden(true)
-                } else if let url = library.renderURL(for: item, front: false) ?? library.renderURL(for: item, front: true) {
+                } else if let url = library.displayThumbnailURL(for: item, front: false) ?? library.displayThumbnailURL(for: item, front: true) {
                     ThumbnailView(url: url, kind: item.kind, maximumPixelSize: 640)
                 } else {
+                    #if !CAM_CAPTURE_EXTENSION
+                    if let remoteURL = jotmoCloud.remotePreviewURL(for: item, front: item.layout().frontIsPrimary)
+                        ?? jotmoCloud.remotePreviewURL(for: item, front: !item.layout().frontIsPrimary) {
+                        AsyncImage(url: remoteURL) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Color(white: 0.12).overlay { Image(systemName: "icloud").foregroundStyle(.secondary) }
+                        }
+                    } else {
+                        Color(white: 0.12).overlay { Image(systemName: library.disk.isCloudOffloaded(item.id) ? "icloud" : "exclamationmark.triangle").foregroundStyle(.secondary) }
+                    }
+                    #else
                     Color(white: 0.12).overlay { Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary) }
+                    #endif
                 }
                 if item.kind == .video {
                     Label(L10n.text(CaptureScreen.time(item.duration ?? 0)), systemImage: "play.fill")
@@ -126,6 +186,28 @@ private struct MemoryCard: View {
         }
     }
 }
+
+#if !CAM_CAPTURE_EXTENSION
+private struct CloudStatusBadge: View {
+    let state: CloudSyncBadgeState
+    var body: some View {
+        Label(L10n.text(state.title), systemImage: state.symbol)
+            .font(.system(size: 10, weight: .medium))
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .foregroundStyle(badgeColor)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(.black.opacity(0.65), in: Capsule())
+    }
+    private var badgeColor: Color {
+        switch state {
+        case .backedUp: .green
+        case .offloaded, .cloudOnly: .blue
+        case .error, .cloudDeleted: .orange
+        default: .white
+        }
+    }
+}
+#endif
 
 struct CaptureInformationCard: View {
     @AppStorage("cameraLanguage") private var interfaceLanguage = "system"

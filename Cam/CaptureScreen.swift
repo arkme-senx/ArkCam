@@ -166,6 +166,10 @@ struct CaptureScreen: View {
     @ObservedObject var locationService: CaptureLocationService
     @StateObject private var albumSaver = AutoAlbumSaver()
     @StateObject private var energyMonitor = CaptureEnergyMonitor()
+    #if !CAM_CAPTURE_EXTENSION
+    @StateObject private var jotmoAuth = JotmoAuthService.shared
+    @StateObject private var jotmoCloud = JotmoCloudSyncService.shared
+    #endif
     @Environment(\.captureAccess) private var captureAccess
     @ObservedObject private var launchRoute = CameraLaunchRoute.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -415,6 +419,36 @@ struct CaptureScreen: View {
     private var cameraSettings: some View {
         NavigationStack {
             Form {
+                #if !CAM_CAPTURE_EXTENSION
+                Section {
+                    NavigationLink {
+                        JotmoAccountSettingsView(auth: jotmoAuth, cloud: jotmoCloud, library: library)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: jotmoAuth.isBound ? "checkmark.icloud.fill" : "icloud")
+                                .font(.title3)
+                                .foregroundStyle(jotmoAuth.isBound ? .green : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.text(jotmoAuth.isBound ? (jotmoAuth.profile?.displayName ?? "已绑定即我账号") : "绑定即我账号"))
+                                    .foregroundStyle(.primary)
+                                if jotmoAuth.isBound, let quota = jotmoAuth.quota {
+                                    Text(L10n.text("云空间 \(CloudSyncSafety.formatBytes(quota.totalUsedBytes)) / \(CloudSyncSafety.formatBytes(quota.quotaBytes))"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else if jotmoAuth.isBound {
+                                    Text(L10n.text("点击查看共享云空间与释放本地存储"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text(L10n.text("共用 5/50/100GB 云空间，释放手机存储"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("settingsJotmoAccount")
+                } header: {
+                    Text(L10n.text("即我账号与云存储"))
+                }
+                #endif
                 Section {
                     NavigationLink {
                         LanguageSettingsView()
@@ -815,12 +849,24 @@ struct CaptureScreen: View {
     private func updateAlbumSaving() {
         library.work.setPhase(workPhase)
         let backgroundDrain = !captureAccess.isLocked && scenePhase == .background && !library.items.isEmpty
+        let isCapturing = camera.isRecording || camera.isStartingVideo || videoStartPending || camera.isTakingPhoto
         albumSaver.update(items: library.items, disk: library.disk,
                           canWork: captureSceneVisible || backgroundDrain,
                           locked: captureAccess.isLocked, energy: energyMonitor.state,
                           pressure: camera.pressureLevel, cameraVisible: captureVisible,
-                          capturing: camera.isRecording || camera.isStartingVideo || videoStartPending || camera.isTakingPhoto,
+                          capturing: isCapturing,
                           backgroundWorkAllowed: library.work.allowsBackgroundWork || backgroundDrain)
+        #if !CAM_CAPTURE_EXTENSION
+        jotmoCloud.updateCaptureGate(
+            cameraVisible: captureVisible,
+            capturing: isCapturing,
+            energy: energyMonitor.state,
+            pressure: camera.pressureLevel,
+            items: library.items,
+            disk: library.disk,
+            library: library
+        )
+        #endif
     }
 
     private func capturePreview(size: CGSize) -> some View {

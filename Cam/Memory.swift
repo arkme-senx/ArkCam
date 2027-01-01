@@ -260,6 +260,11 @@ struct LibraryDisk {
             let metadata = folder.appendingPathComponent("memory.json")
             guard let data = try? Data(contentsOf: metadata),
                   var item = try? decoder.decode(MemoryItem.self, from: data) else { return nil }
+            // Legally offloaded cloud memories deliberately remove large originals while keeping
+            // metadata, Live timing, and capture notes intact for instant thumbnails & restore.
+            if Self.hasOffloadMarker(in: folder) {
+                return item
+            }
             if let name = item.rearFile, !FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
                 item.rearFile = nil
                 item.captureNote = "后摄原片缺失，已保留其余素材。"
@@ -282,6 +287,27 @@ struct LibraryDisk {
             }
             return item
         }.sorted { $0.captureDate > $1.captureDate }
+    }
+
+    func thumbnailURL(for id: UUID, front: Bool) -> URL? {
+        let candidate = folder(for: id).appendingPathComponent(front ? "front-thumb.jpg" : "rear-thumb.jpg")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    func isCloudOffloaded(_ id: UUID) -> Bool {
+        Self.hasOffloadMarker(in: folder(for: id))
+    }
+
+    func removeFolder(for id: UUID) {
+        try? FileManager.default.removeItem(at: folder(for: id))
+    }
+
+    private static func hasOffloadMarker(in folder: URL) -> Bool {
+        struct OffloadProbe: Decodable { let localState: String? }
+        let url = folder.appendingPathComponent("cloud-sync.json")
+        guard let data = try? Data(contentsOf: url),
+              let probe = try? JSONDecoder().decode(OffloadProbe.self, from: data) else { return false }
+        return probe.localState == "offloaded" || probe.localState == "reclaiming"
     }
 
     func unfinishedDrafts() -> [CaptureDraft] {
