@@ -241,6 +241,8 @@ struct CaptureScreen: View {
     @State private var focusDismissTask: Task<Void, Never>?
     @State private var cameraTransitionTask: Task<Void, Never>?
     @State private var cameraTransitionStatusVisible = false
+    @State private var layoutSyncTask: Task<Void, Never>?
+    @State private var lastLayoutSyncAt: TimeInterval = 0
 
     private var cameraCanvas: some View {
         GeometryReader { geometry in
@@ -580,7 +582,7 @@ struct CaptureScreen: View {
             }
         }
         .onChange(of: launchRoute.destination) { _, _ in consumeLaunchRoute() }
-        .onChange(of: layout) { _, value in library.work.userInteracted(); camera.updateLayout(value) }
+        .onChange(of: layout) { _, value in syncLayoutChange(value) }
         .onChange(of: livePhotoEnabled) { _, enabled in
             Task {
                 await camera.setLivePhotoEnabled(enabled)
@@ -789,14 +791,36 @@ struct CaptureScreen: View {
         return .preview
     }
 
+    private func syncLayoutChange(_ value: CameraLayout) {
+        let now = ProcessInfo.processInfo.systemUptime
+        // Coalesce 60 Hz PiP drag samples so continuous dragging does not spam
+        // main-actor work timers and capture-queue dispatches every frame.
+        if now - lastLayoutSyncAt >= 1.0 / 15 {
+            lastLayoutSyncAt = now
+            layoutSyncTask?.cancel(); layoutSyncTask = nil
+            library.work.userInteracted()
+            camera.updateLayout(value)
+            return
+        }
+        layoutSyncTask?.cancel()
+        layoutSyncTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            lastLayoutSyncAt = ProcessInfo.processInfo.systemUptime
+            layoutSyncTask = nil
+            library.work.userInteracted()
+            camera.updateLayout(layout)
+        }
+    }
+
     private func updateAlbumSaving() {
         library.work.setPhase(workPhase)
+        let backgroundDrain = !captureAccess.isLocked && scenePhase == .background && !library.items.isEmpty
         albumSaver.update(items: library.items, disk: library.disk,
-                          canWork: captureSceneVisible,
+                          canWork: captureSceneVisible || backgroundDrain,
                           locked: captureAccess.isLocked, energy: energyMonitor.state,
                           pressure: camera.pressureLevel, cameraVisible: captureVisible,
                           capturing: camera.isRecording || camera.isStartingVideo || videoStartPending || camera.isTakingPhoto,
-                          backgroundWorkAllowed: library.work.allowsBackgroundWork)
+                          backgroundWorkAllowed: library.work.allowsBackgroundWork || backgroundDrain)
     }
 
     private func capturePreview(size: CGSize) -> some View {
@@ -869,17 +893,7 @@ struct CaptureScreen: View {
     private func topCameraControls(scale: CGFloat) -> some View {
         ZStack {
             if camera.isRecording {
-                HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 7, height: 7)
-                    Text(L10n.text(Self.time(camera.elapsed))).monospacedDigit()
-                        .font(.system(size: 14 * scale, weight: .semibold))
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(.black.opacity(0.5), in: Capsule())
-                .accessibilityIdentifier("recordingTimer")
-                Text(camera.actualVideoProfile.title).font(.caption2).foregroundStyle(.white)
-                    .monospacedDigit()
-                    .offset(y: 31).accessibilityIdentifier("recordingFormat")
+                RecordingTimerControls(camera: camera, scale: scale)
             } else {
                 HStack(spacing: 0) {
                     Button(action: cycleLighting) {
@@ -1027,6 +1041,7 @@ struct CaptureScreen: View {
     }
 
     private var savingCount: Int { camera.pendingSaveCount + albumSaver.pendingCount }
+    private var activelySaving: Bool { camera.pendingSaveCount > 0 || albumSaver.isSaving }
     private var saveNeedsAttention: Bool { camera.saveIssue != nil || albumSaver.issue != nil }
 
     private func bottomCameraControls(chrome: CameraChromeGeometry) -> some View {
@@ -1053,11 +1068,12 @@ struct CaptureScreen: View {
                 .frame(width: chrome.bottomDiameter, height: chrome.bottomDiameter)
                 .clipShape(Circle())
                 .overlay {
-                    if savingCount > 0 {
+                    if activelySaving {
                         Circle().strokeBorder(.black.opacity(0.45), lineWidth: 3)
                         ProgressView().tint(.white)
                             .padding(5).background(.black.opacity(0.45), in: Circle())
-                            .accessibilityIdentifier("gallerySaveProgress")
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
@@ -1065,7 +1081,7 @@ struct CaptureScreen: View {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.yellow, .black)
                             .font(.system(size: 16 * chrome.scale))
-                    } else if savingCount > 1 {
+                    } else if savingCount > (activelySaving ? 1 : 0) {
                         Text(L10n.text("\(savingCount)")).font(.system(size: 10 * chrome.scale, weight: .semibold))
                             .padding(4).background(.black.opacity(0.75), in: Capsule())
                     }
@@ -2070,24 +2086,43 @@ struct PIPInteraction: ViewModifier {
     }
 }
 
+private struct RecordingTimerControls: View {
+    @ObservedObject var camera: DualCamera
+    let scale: CGFloat
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 6) {
+                Circle().fill(.red).frame(width: 7, height: 7)
+                Text(L10n.text(CaptureScreen.time(camera.elapsed))).monospacedDigit()
+                    .font(.system(size: 14 * scale, weight: .semibold))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.5), in: Capsule())
+            .accessibilityIdentifier("recordingTimer")
+            Text(camera.actualVideoProfile.title).font(.caption2).foregroundStyle(.white)
+                .monospacedDigit()
+                .offset(y: 31).accessibilityIdentifier("recordingFormat")
+        }
+    }
+}
+
 struct ThumbnailView: View {
-    @AppStorage("cameraLanguage") private var interfaceLanguage = CameraDefaults.string("cameraLanguage")
     let url: URL
     let kind: CaptureKind
     var maximumPixelSize: Int = 800
     @State private var image: UIImage?
     var body: some View {
-        let _ = interfaceLanguage
-        GeometryReader { geometry in
-            Group {
+        Color(white: 0.15)
+            .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
-                else { Color(white: 0.15).overlay { Image(systemName: "photo").foregroundStyle(.secondary) } }
-            }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
-        }
-        .task(id: url) {
-            let loaded = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: maximumPixelSize)
-            if !Task.isCancelled { image = loaded }
-        }
+                else { Image(systemName: "photo").foregroundStyle(.secondary) }
+            }
+            .clipped()
+            .task(id: url) {
+                let loaded = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: maximumPixelSize)
+                if !Task.isCancelled { image = loaded }
+            }
     }
 }
 

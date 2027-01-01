@@ -174,7 +174,9 @@ final class CameraLevelMonitor: ObservableObject {
         }
         #endif
         guard motion.isDeviceMotionAvailable else { active = false; record(event: "unavailable"); return }
-        motion.deviceMotionUpdateInterval = 1.0 / 30
+        // 20 Hz divides 60 Hz displays cleanly (3 VSyncs) while reducing
+        // continuous gyro + accelerometer sensor-fusion CPU wakeups by 33%.
+        motion.deviceMotionUpdateInterval = 1.0 / 20
         motion.showsDeviceMovementDisplay = false
         // Gravity does not need compass heading or a camera image analysis pass.
         let processor = CameraLevelSampleProcessor()
@@ -193,20 +195,37 @@ final class CameraLevelMonitor: ObservableObject {
                 guard let self, active, generation == token else { return }
                 guard let sample = processor.takeLatest() else { return }
                 lastSampleAt = sample.uptime
-                if sample.reading != reading { reading = sample.reading }
+                if sample.reading != reading {
+                    reading = sample.reading
+                }
+                ensureWatchdogIfVisible(token: token)
                 #if DEBUG
                 samples += 1
-                if samples % 30 == 0 { record(event: "sample") }
+                if samples % 20 == 0 { record(event: "sample") }
                 #endif
             }
         }
         record(event: "start")
+    }
+
+    private func ensureWatchdogIfVisible(token: Int) {
+        guard reading.mode != .hidden else {
+            watchdog?.cancel(); watchdog = nil
+            return
+        }
+        guard watchdog == nil else { return }
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
                 guard let self, active, generation == token else { return }
+                if reading.mode == .hidden {
+                    watchdog = nil
+                    return
+                }
                 if let lastSampleAt, ProcessInfo.processInfo.systemUptime - lastSampleAt > 0.5 {
                     reading = .hidden
+                    watchdog = nil
+                    return
                 }
             }
         }

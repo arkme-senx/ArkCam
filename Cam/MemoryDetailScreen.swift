@@ -122,9 +122,9 @@ struct MemoryDetailScreen: View {
                         ZStack {
                             DualFrameView(layout: layout, interactionEnabled: isEditingLayout,
                                           onDraggingChanged: draggingChanged) {
-                                ThumbnailView(url: rear, kind: .photo, maximumPixelSize: 4096)
+                                ProgressiveDetailPhotoView(url: rear)
                             } front: {
-                                ThumbnailView(url: front, kind: .photo, maximumPixelSize: 4096)
+                                ProgressiveDetailPhotoView(url: front)
                             }
                             .allowsHitTesting(isEditingLayout)
                             if item.isLivePhoto {
@@ -157,7 +157,7 @@ struct MemoryDetailScreen: View {
                 } else {
                     ZStack(alignment: .bottom) {
                         if let url = library.renderURL(for: item, front: false) ?? library.renderURL(for: item, front: true) {
-                            ThumbnailView(url: url, kind: item.kind, maximumPixelSize: 4096)
+                            ProgressiveDetailPhotoView(url: url, kind: item.kind)
                         }
                         Text(L10n.text(item.captureNote ?? "两路原片不完整，暂时无法合成。"))
                             .font(.callout).padding().background(.black.opacity(0.7))
@@ -388,13 +388,38 @@ struct MemoryDetailScreen: View {
 }
 
 
+private struct ProgressiveDetailPhotoView: View {
+    let url: URL
+    var kind: CaptureKind = .photo
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color(white: 0.15)
+            .overlay {
+                if let image { Image(uiImage: image).resizable().scaledToFill() }
+                else { Image(systemName: "photo").foregroundStyle(.secondary) }
+            }
+            .clipped()
+            .task(id: url) {
+                image = nil
+                if let preview = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: 640),
+                   !Task.isCancelled {
+                    image = preview
+                }
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                if let full = await ThumbnailLoader.image(url: url, kind: kind, maximumPixelSize: 4096),
+                   !Task.isCancelled {
+                    image = full
+                }
+            }
+    }
+}
+
 struct MemoryStripThumbnail: View {
-    @AppStorage("cameraLanguage") private var interfaceLanguage = "system"
     let item: MemoryItem
     let library: MediaLibrary
 
     var body: some View {
-        let _ = interfaceLanguage
         ZStack(alignment: .bottomTrailing) {
             if let rear = library.renderURL(for: item, front: false), let front = library.renderURL(for: item, front: true) {
                 DualFrameView(layout: .constant(item.layout()), interactionEnabled: false) {

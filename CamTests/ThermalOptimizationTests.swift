@@ -41,13 +41,32 @@ final class ThermalOptimizationTests: XCTestCase {
     }
 
     func testWarmIdleCadenceRestoresSelectedVideoRateAtStart() {
-        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 60, pressure: .normal, videoMode: true, recording: false), 24)
-        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .normal, videoMode: false, recording: false), 24)
-        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .fair, videoMode: false, recording: false), 22)
-        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .serious, videoMode: false, recording: false), 20)
+        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 60, pressure: .normal, videoMode: true, recording: false), 30)
+        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .normal, videoMode: false, recording: false), 30)
+        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .fair, videoMode: false, recording: false), 20)
+        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 30, pressure: .serious, videoMode: false, recording: false), 15)
         XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 60, pressure: .fair, videoMode: true, recording: true), 60)
         XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 24, pressure: .normal, videoMode: true, recording: false), 24)
-        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 60, pressure: .critical, videoMode: true, recording: true), 15)
+        XCTAssertEqual(CaptureWorkPolicy.frameRate(requested: 60, pressure: .critical, videoMode: true, recording: true), 12)
+        // Every pressure tier divides both 60 Hz (iPhone 15) and 120 Hz screens cleanly.
+        for level in [CameraPressureLevel.normal, .fair, .serious, .critical, .shutdown] {
+            let fps = Int(CameraLoadPolicy.plan(level: level, causes: []).frameRate)
+            XCTAssertEqual(60 % fps, 0, "60 Hz pulldown-free divisor required for \(level)")
+            XCTAssertEqual(120 % fps, 0, "120 Hz pulldown-free divisor required for \(level)")
+        }
+    }
+
+    func testStillPhotoPreviewDisablesVideoLookaheadStabilizationUntilNeeded() {
+        XCTAssertFalse(CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: true, videoMode: false, liveBufferingEnabled: false, recording: false))
+        XCTAssertTrue(CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: true, videoMode: false, liveBufferingEnabled: true, recording: false))
+        XCTAssertTrue(CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: true, videoMode: true, liveBufferingEnabled: false, recording: false))
+        XCTAssertTrue(CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: true, videoMode: false, liveBufferingEnabled: false, recording: true))
+        XCTAssertFalse(CameraStabilizationPolicy.requiresVideoStabilization(
+            stabilizationEnabled: false, videoMode: true, liveBufferingEnabled: true, recording: true))
     }
 
     func testPreviewDisplayCadenceUsesAnAccumulatedDeadline() {
@@ -98,9 +117,14 @@ final class ThermalOptimizationTests: XCTestCase {
         XCTAssertFalse(allowed(.serious, .normal, visible: false))
         XCTAssertFalse(allowed(.fair, .normal))
         XCTAssertFalse(allowed(.nominal, .serious))
-        XCTAssertTrue(allowed(.fair, .normal, heavy: false))
+        XCTAssertFalse(allowed(.fair, .normal, heavy: false))
+        // Heavy video/Live/48MP composites must wait until the dual-camera
+        // viewfinder leaves screen, while normal 12MP photos may save quietly.
+        XCTAssertFalse(allowed(.nominal, .normal, visible: true, heavy: true))
+        XCTAssertTrue(allowed(.nominal, .normal, visible: true, heavy: false))
+        XCTAssertTrue(allowed(.nominal, .normal, visible: false, heavy: true))
+        XCTAssertTrue(allowed(.fair, .normal, visible: false, heavy: true))
         XCTAssertTrue(allowed(.nominal, .serious, visible: false))
-        XCTAssertTrue(allowed(.nominal, .normal))
     }
 
     func testPrimaryExportKeepsBothSourcesWhenPrimaryChanges() throws {
@@ -210,5 +234,208 @@ final class ThermalOptimizationTests: XCTestCase {
         XCTAssertNotNil(changed); XCTAssertFalse(first === changed)
         let detail = await cache.image(url: url, kind: .photo, maximumPixelSize: 4096)
         XCTAssertGreaterThan(detail?.size.width ?? 0, first?.size.width ?? 0)
+    }
+
+    func testThumbnailCachePersistsAcrossColdInstancesAndInvalidatesOnRewrite() async throws {
+        let movie = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mov")
+        defer { try? FileManager.default.removeItem(at: movie) }
+        try await DebugFixtures.writeMovie(to: movie, front: false, seconds: 1, width: 270, height: 480)
+        let warm = ThumbnailCache()
+        let first = await warm.image(url: movie, kind: .video, maximumPixelSize: 240)
+        XCTAssertNotNil(first)
+        let warmDecodes = await warm.sourceDecodeCount
+        let warmDiskHits = await warm.diskHitCount
+        XCTAssertEqual(warmDecodes, 1)
+        XCTAssertEqual(warmDiskHits, 0)
+
+        // A cold instance has an empty NSCache and must hit the persistent disk thumbnail
+        // without opening AVAssetImageGenerator on the source movie.
+        let cold = ThumbnailCache()
+        let fromDisk = await cold.image(url: movie, kind: .video, maximumPixelSize: 240)
+        XCTAssertNotNil(fromDisk)
+        let coldDiskHits = await cold.diskHitCount
+        let coldDecodesBeforeRewrite = await cold.sourceDecodeCount
+        XCTAssertEqual(coldDiskHits, 1)
+        XCTAssertEqual(coldDecodesBeforeRewrite, 0)
+        XCTAssertEqual(fromDisk?.cgImage?.width, first?.cgImage?.width)
+        XCTAssertEqual(fromDisk?.cgImage?.height, first?.cgImage?.height)
+
+        // Rewriting the movie at the exact same URL changes its fstatat signature
+        // and must invalidate the stale disk entry and decode the new dimensions.
+        try FileManager.default.removeItem(at: movie)
+        try await DebugFixtures.writeMovie(to: movie, front: true, seconds: 1, width: 480, height: 270)
+        let afterRewrite = await cold.image(url: movie, kind: .video, maximumPixelSize: 240)
+        XCTAssertNotNil(afterRewrite)
+        let coldDecodesAfterRewrite = await cold.sourceDecodeCount
+        XCTAssertEqual(coldDecodesAfterRewrite, 1)
+        XCTAssertGreaterThan(afterRewrite?.cgImage?.width ?? 0, afterRewrite?.cgImage?.height ?? 0)
+    }
+
+    func testPressureStepRecoveryClearsTargetWhenInterruptedAndStepsToNormal() {
+        var machine = CameraPressureRecoveryState()
+        XCTAssertEqual(machine.evaluate(current: .critical), .applyImmediate(.critical))
+        XCTAssertEqual(machine.applied, .critical)
+
+        // Cool-down schedules only one step (critical -> serious).
+        XCTAssertEqual(machine.evaluate(current: .normal), .scheduleRecovery(target: .serious))
+        XCTAssertEqual(machine.evaluate(current: .normal), .none, "Duplicate cool-down while pending is coalesced")
+
+        // Timer fires right as pressure rebounded to .critical: target must clear
+        // so a subsequent drop to .normal is NOT stuck forever!
+        let aborted = machine.timerFired(target: .serious, current: .critical, wantsRunning: true)
+        XCTAssertNil(aborted.applied)
+        XCTAssertFalse(aborted.scheduleNext)
+        XCTAssertNil(machine.recoveryTarget)
+
+        // Pressure drops again -> must schedule .serious again instead of stalling!
+        XCTAssertEqual(machine.evaluate(current: .normal), .scheduleRecovery(target: .serious))
+        let step1 = machine.timerFired(target: .serious, current: .normal, wantsRunning: true)
+        XCTAssertEqual(step1.applied, .serious)
+        XCTAssertTrue(step1.scheduleNext)
+
+        XCTAssertEqual(machine.evaluate(current: .normal), .scheduleRecovery(target: .fair))
+        let step2 = machine.timerFired(target: .fair, current: .normal, wantsRunning: true)
+        XCTAssertEqual(step2.applied, .fair)
+        XCTAssertTrue(step2.scheduleNext)
+
+        XCTAssertEqual(machine.evaluate(current: .normal), .scheduleRecovery(target: .normal))
+        let step3 = machine.timerFired(target: .normal, current: .normal, wantsRunning: true)
+        XCTAssertEqual(step3.applied, .normal)
+        XCTAssertFalse(step3.scheduleNext)
+        XCTAssertEqual(machine.applied, .normal)
+    }
+
+    @MainActor
+    func testBackgroundDrainAcquiresTaskBeforeBudgetCheckAndChainsMultipleHeavyItems() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("saver-\(UUID().uuidString)")
+        let disk = try LibraryDisk(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var first = MemoryItem(id: UUID(), createdAt: Date(timeIntervalSinceNow: -10), kind: .video,
+                               rearFile: "r1.mov", frontFile: "f1.mov", capturedLayout: CameraLayout())
+        first.albumSaveMode = .dual
+        var second = MemoryItem(id: UUID(), createdAt: Date(timeIntervalSinceNow: -5), kind: .video,
+                                rearFile: "r2.mov", frontFile: "f2.mov", capturedLayout: CameraLayout())
+        second.albumSaveMode = .dual
+        for id in [first.id, second.id] {
+            try FileManager.default.createDirectory(at: disk.folder(for: id), withIntermediateDirectories: true)
+        }
+
+        var isBackgrounded = false
+        var activeTask = false
+        var beginCalls = 0
+        var endCalls = 0
+        var simulatedPostBeginBudget: TimeInterval = 28
+        var exportedOrder: [UUID] = []
+
+        let saver = AutoAlbumSaver()
+        saver.photoAuthorizationProvider = { .authorized }
+        saver.backgroundRuntime = BackgroundSaveRuntime(
+            isBackgrounded: { isBackgrounded },
+            // Simulate iOS returning 0 remaining time BEFORE beginBackgroundTask is held.
+            remainingTime: { activeTask ? simulatedPostBeginBudget : 0 },
+            beginTask: { _ in
+                if !activeTask {
+                    activeTask = true
+                    beginCalls += 1
+                }
+                return true
+            },
+            endTask: {
+                if activeTask {
+                    activeTask = false
+                    endCalls += 1
+                }
+            }
+        )
+        saver.exportHandler = { item, targetDisk, _, _ in
+            try await Task.sleep(for: .milliseconds(25))
+            try AlbumSaveStore(disk: targetDisk).write(AlbumSaveReceipt(phase: .saved, assetIdentifiers: ["ok-\(item.id)"]), for: item.id)
+            await MainActor.run { exportedOrder.append(item.id) }
+        }
+
+        // 1. While dual-camera viewfinder is visible, heavy items must defer with the explicit reason.
+        saver.update(items: [first, second], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .nominal, lowPower: false), pressure: .normal,
+                     cameraVisible: true, capturing: false, backgroundWorkAllowed: true)
+        for _ in 0..<40 where saver.state(for: first) == .unknown {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(saver.state(for: first), .waiting("离开取景或进入回忆后继续保存"))
+        XCTAssertTrue(exportedOrder.isEmpty)
+
+        // Lightweight still photos deferred by low power or fair thermal/pressure in viewfinder also report exact reasons.
+        var lightPhoto = MemoryItem(id: UUID(), createdAt: Date(), kind: .photo,
+                                    rearFile: "p1.jpg", frontFile: "p2.jpg", capturedLayout: CameraLayout())
+        lightPhoto.albumSaveMode = .dual
+        try FileManager.default.createDirectory(at: disk.folder(for: lightPhoto.id), withIntermediateDirectories: true)
+        saver.update(items: [lightPhoto], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .nominal, lowPower: true), pressure: .normal,
+                     cameraVisible: true, capturing: false, backgroundWorkAllowed: true)
+        for _ in 0..<40 where saver.state(for: lightPhoto) == .unknown {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(saver.state(for: lightPhoto), .waiting("低电量模式：进入回忆继续保存"))
+        saver.update(items: [lightPhoto], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .fair, lowPower: false), pressure: .normal,
+                     cameraVisible: true, capturing: false, backgroundWorkAllowed: true)
+        XCTAssertEqual(saver.state(for: lightPhoto), .waiting("等待降温"))
+        saver.update(items: [lightPhoto], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .nominal, lowPower: false), pressure: .fair,
+                     cameraVisible: true, capturing: false, backgroundWorkAllowed: true)
+        XCTAssertEqual(saver.state(for: lightPhoto), .waiting("等待相机负载降低"))
+
+        // 2. App enters background (camera paused -> cameraVisible=false): must acquire
+        // UIBackgroundTask BEFORE reading remainingTime, chain both heavy items under
+        // a SINGLE continuous task, and release once empty.
+        isBackgrounded = true
+        saver.update(items: [first, second], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .nominal, lowPower: false), pressure: .normal,
+                     cameraVisible: false, capturing: false, backgroundWorkAllowed: true)
+        await saver.waitForAutomaticSaves()
+        for _ in 0..<40 where exportedOrder.count < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(exportedOrder, [first.id, second.id])
+        XCTAssertEqual(beginCalls, 1, "Sequential heavy exports must share one continuous UIBackgroundTask")
+        XCTAssertEqual(endCalls, 1)
+        XCTAssertFalse(activeTask)
+
+        // 3. When remaining background budget drops below 10s, new heavy exports must wait cleanly.
+        var third = MemoryItem(id: UUID(), createdAt: Date(), kind: .video,
+                               rearFile: "r3.mov", frontFile: "f3.mov", capturedLayout: CameraLayout())
+        third.albumSaveMode = .dual
+        try FileManager.default.createDirectory(at: disk.folder(for: third.id), withIntermediateDirectories: true)
+        simulatedPostBeginBudget = 6
+        saver.update(items: [first, second, third], disk: disk, canWork: true, locked: false,
+                     energy: .init(thermal: .nominal, lowPower: false), pressure: .normal,
+                     cameraVisible: false, capturing: false, backgroundWorkAllowed: true)
+        for _ in 0..<30 where saver.state(for: third) == .unknown {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(exportedOrder.contains(third.id))
+        XCTAssertFalse(activeTask, "Insufficient budget abort must release the temporary UIBackgroundTask")
+    }
+
+    func testDiskThumbnailPruningReclaimsOldestFilesToTargetBudget() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-prune-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let oldFile = folder.appendingPathComponent("old.jpg")
+        let midFile = folder.appendingPathComponent("mid.jpg")
+        let newFile = folder.appendingPathComponent("new.jpg")
+        let chunk = Data(repeating: 0x42, count: 40_000)
+        for (index, url) in [oldFile, midFile, newFile].enumerated() {
+            try chunk.write(to: url)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: TimeInterval(1_700_000_000 + index * 60))],
+                ofItemAtPath: url.path)
+        }
+        ThumbnailCache.pruneDiskCache(in: folder, maximumBytes: 100_000, targetBytes: 50_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: midFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newFile.path))
     }
 }

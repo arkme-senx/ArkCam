@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/thermal-and-60hz-preview-perf.md
 import Foundation
 import SwiftUI
 
@@ -38,8 +39,11 @@ enum CaptureWorkPolicy {
                             cameraVisible: Bool, capturing: Bool, heavy: Bool) -> Bool {
         guard !capturing, energy.thermal != .serious, energy.thermal != .critical else { return false }
         guard cameraVisible else { return true }
-        guard pressure < .serious else { return false }
-        return !heavy || (energy.thermal == .nominal && !energy.lowPower && pressure == .normal)
+        // Never run multi-track video/Live/48MP re-encoding concurrently with an
+        // active dual-camera viewfinder; defer heavy composites until the user
+        // opens Memories/Settings or backgrounds the app.
+        guard !heavy else { return false }
+        return energy.thermal == .nominal && !energy.lowPower && pressure == .normal
     }
 }
 

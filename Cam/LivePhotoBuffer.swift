@@ -1,6 +1,8 @@
+// PARITY_SPEC: docs/feature-parity/thermal-and-60hz-preview-perf.md
 import AVFoundation
 import Accelerate
 import CoreImage
+import VideoToolbox
 
 // Accessed only from DualCamera's serial capture queue. It keeps a small,
 // downscaled rolling window so dual-camera Live Photos do not require hundreds
@@ -40,9 +42,22 @@ final class LivePhotoBuffer {
     private var frontPool: CVPixelBufferPool?
     private var rearPoolDescription: (width: Int, height: Int, format: OSType)?
     private var frontPoolDescription: (width: Int, height: Int, format: OSType)?
+    private var pixelTransferSession: VTPixelTransferSession?
     private static let imageContext = CIContext(options: [.cacheIntermediates: false])
 
-    init(callbackQueue: DispatchQueue) { self.callbackQueue = callbackQueue }
+    init(callbackQueue: DispatchQueue) {
+        self.callbackQueue = callbackQueue
+        var session: VTPixelTransferSession?
+        if VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &session) == noErr {
+            pixelTransferSession = session
+        }
+    }
+
+    deinit {
+        if let pixelTransferSession {
+            VTPixelTransferSessionInvalidate(pixelTransferSession)
+        }
+    }
 
     #if DEBUG
     var diagnostics: [String: Any] {
@@ -244,6 +259,14 @@ final class LivePhotoBuffer {
         guard let pool,
               CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destination) == kCVReturnSuccess,
               let destination else { return nil }
+
+        // Prefer Apple Silicon's hardware Media Engine scaler (zero CPU lock /
+        // zero IOSurface cache flush on cam.capture). Fall back to Accelerate
+        // vImage only if VideoToolbox declines a synthetic buffer format.
+        if let pixelTransferSession,
+           VTPixelTransferSessionTransferImage(pixelTransferSession, from: source, to: destination) == noErr {
+            return destination
+        }
 
         CVPixelBufferLockBaseAddress(source, .readOnly)
         CVPixelBufferLockBaseAddress(destination, [])

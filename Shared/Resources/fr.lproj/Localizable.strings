@@ -441,3 +441,4 @@
 "（当前 %@ fps）" = "(actuellement %@ fps)";
 
 "相册保存状态：正在读取…" = "Lecture de l’état d’enregistrement dans l’album…";
+"离开取景或进入回忆后继续保存" = "Ouvrez Souvenirs ou quittez la caméra pour continuer l’enregistrement";
